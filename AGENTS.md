@@ -42,18 +42,25 @@ if you invoke `node --test` directly, build first or you are testing old code.
 
 **Do not run `npm publish` locally.** Publication happens in CI:
 
-1. Land changes on `main`. CI runs on push to `main` — Node 22 and 24, plus
-   audit and pack validation.
-2. Bump `version` in `package.json` and update `CHANGELOG.md`.
-3. Create a signed tag `vX.Y.Z` **matching the package version exactly**; the
-   workflow hard-fails if `tag != v$VERSION`.
-4. Publish a GitHub release for that tag. That triggers
-   `.github/workflows/publish.yml`, which publishes with npm provenance.
-   Prereleases go to the `next` dist-tag automatically.
+1. Land changes on `main`, with the version's notes under `## [Unreleased]` in
+   `CHANGELOG.md`. CI runs on push to `main` — Node 22 and 24, plus audit and pack
+   validation.
+2. Run `gh workflow run release.yml -f version=X.Y.Z`. The shared workflow
+   (`chrismessina/raycast-harness`, `npm-library-release.yml`) bumps `package.json`,
+   `package-lock.json` and the CHANGELOG heading (`## [X.Y.Z] - date`), runs the tests,
+   commits through the GitHub API (GitHub signs it), tags `vX.Y.Z`, creates the GitHub
+   release, and starts `.github/workflows/publish.yml` at the tag. Re-running the same
+   version makes whichever of the tag, the GitHub release and the npm upload is still
+   missing. The one exception: if `main` moves on after the release commit but before its
+   tag exists, tag that `Release X.Y.Z` commit by hand, then re-run. Watch the
+   `Publish Package` run: that is where npm is reached.
+3. A prerelease is still released by hand: bump, tag `vX.Y.Z-…`, and publish a GitHub
+   release marked as a prerelease. `publish.yml` sends it to the `next` dist-tag.
 
-Publish authenticates with `secrets.NPM_TOKEN`. `id-token: write` only mints the
-provenance attestation and is **not** a publish credential — dropping the token
-while keeping `--provenance` fails with `ENEEDAUTH`.
+The upload authenticates through npm trusted publishing: no stored token.
+`id-token: write` lets npm exchange GitHub's OIDC token for a short-lived credential.
+npmjs.com's trusted publisher for this package names this repository and
+`publish.yml`; renaming that file breaks every release until the entry is updated.
 
 Commits are SSH-signed via the 1Password agent. If signing fails, leave the work
 staged and say so rather than bypassing it.

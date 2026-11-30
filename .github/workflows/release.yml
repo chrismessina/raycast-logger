@@ -1,0 +1,30 @@
+name: Release
+
+# Releases this package with nothing on the maintainer's machine:
+#   gh workflow run release.yml -f version=x.y.z
+# The shared workflow bumps, tests, commits (GitHub signs it), tags, creates the GitHub release,
+# then starts this repository's own upload workflow at the tag. Re-running the same version
+# resumes. Write the version's notes under the CHANGELOG's Unreleased heading first.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "The version to release (x.y.z)"
+        required: true
+
+permissions:
+  contents: write # the release commit, the tag and the GitHub release
+  actions: write # starting the upload workflow at the tag
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    uses: chrismessina/raycast-harness/.github/workflows/npm-library-release.yml@main
+    with:
+      version: ${{ inputs.version }}
+      runs-on: ubuntu-latest
+      test-command: npm test
