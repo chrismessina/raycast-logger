@@ -3,6 +3,15 @@ name: Publish Package
 # Uploads through npm trusted publishing (OIDC): no stored token. npmjs.com's trusted publisher for
 # this package names this repository and `publish.yml`. Normally started by release.yml (the
 # shared npm-library-release workflow) at the release tag; a release made by hand still triggers it.
+#
+# No privileged job runs third-party code (raycast-harness docs/plans/2026-12-07-release-job-split.md):
+#   build   contents: read, no secrets. The only job that runs `npm ci`, the build and the tests.
+#           Hands over the compiled dist/ as data (dist.tar), nothing else.
+#   upload  id-token: write. Runs only pinned actions, the npm CLI and the harness's
+#           dist-archive.mjs (Node built-ins only). Rechecks the tag and npm from its own checkout
+#           at GITHUB_SHA, unpacks dist/ into it, and uploads with `--ignore-scripts`, so
+#           package.json and every other shipped file come from that checkout.
+# Outputs and expressions reach shell only through `env:`.
 on:
   release:
     types: [published]
@@ -12,6 +21,11 @@ concurrency:
   group: npm-publish-${{ github.event.release.tag_name || github.ref_name }}
   cancel-in-progress: false
 
+env:
+  # The raycast-harness commit whose scripts/dist-archive.mjs packs and unpacks dist/. Changing that
+  # script means bumping this SHA in all four library repos.
+  RX_HARNESS_SHA: 59c841a84f1f350716f0bd800984ca4e58846651
+
 jobs:
   build:
     # A manual start only from a tag: a branch named like a version must not upload.
@@ -20,41 +34,160 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
-      id-token: write
+    outputs:
+      already: ${{ steps.check.outputs.already }}
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v6
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      # Pinned so a release never meets a new npm.
+      - run: npm install -g --ignore-scripts npm@11.19.1
+      - run: npm ci
+      # `npm test` builds dist/ first.
+      - run: npm test
+      - run: npm audit --audit-level=high
+      - name: Verify the tag matches package.json
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name || github.ref_name }}
+        run: |
+          VERSION="$(node -p "require('./package.json').version")"
+          if [ "$RELEASE_TAG" != "v$VERSION" ]; then
+            echo "::error::Release tag $RELEASE_TAG does not match package version v$VERSION."
+            exit 1
+          fi
+      - name: Check whether this version is already published
+        id: check
+        run: |
+          VERSION="$(node -p "require('./package.json').version")"
+          NAME="$(node -p "require('./package.json').name")"
+          # Published, confirmed absent (E404), or unknown; unknown stops rather than upload blind.
+          set +e; OUT="$(npm view "$NAME@$VERSION" version 2>&1)"; CODE=$?; set -e
+          if [ "$CODE" -eq 0 ] && [ "$OUT" = "$VERSION" ]; then
+            echo "already=true" >> "$GITHUB_OUTPUT"
+            echo "$NAME@$VERSION is already published; the upload job will skip."
+          elif printf '%s' "$OUT" | grep -q E404; then
+            echo "already=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Could not tell whether $NAME@$VERSION is published: $OUT"
+            exit 1
+          fi
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          repository: chrismessina/raycast-harness
+          ref: ${{ env.RX_HARNESS_SHA }}
+          path: .rx-release
+          persist-credentials: false
+      - name: Require the harness checkout to be the pinned commit
+        run: |
+          test "$(git -C .rx-release rev-parse HEAD)" = "$RX_HARNESS_SHA" || { echo "::error::the harness checkout is not $RX_HARNESS_SHA"; exit 1; }
+      - name: Pack dist/
+        run: node .rx-release/scripts/dist-archive.mjs pack dist "$RUNNER_TEMP/dist.tar"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: ${{ runner.temp }}/dist.tar
+          if-no-files-found: error
+
+  upload:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write # npm trusted publishing and provenance
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify the tag matches package.json
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name || github.ref_name }}
+        run: |
+          VERSION="$(node -p "require('./package.json').version")"
+          if [ "$RELEASE_TAG" != "v$VERSION" ]; then
+            echo "::error::Release tag $RELEASE_TAG does not match package version v$VERSION."
+            exit 1
+          fi
+      # This job's own lookup decides; the build job's `already` is only a hint, and any
+      # disagreement stops the run. A lookup that times out is unknown, never absent.
+      - name: Check again whether this version is already published
+        id: npm
+        env:
+          BUILD_ALREADY: ${{ needs.build.outputs.already }}
+        run: |
+          case "$BUILD_ALREADY" in true|false) ;; *) echo "::error::the build job's already is '$BUILD_ALREADY', not true or false"; exit 1 ;; esac
+          VERSION="$(node -p "require('./package.json').version")"
+          NAME="$(node -p "require('./package.json').name")"
+          set +e; OUT="$(timeout 120 npm view "$NAME@$VERSION" version 2>&1)"; CODE=$?; set -e
+          if [ "$CODE" -eq 124 ]; then
+            echo "::error::Timed out asking npm whether $NAME@$VERSION is published."
+            exit 1
+          elif [ "$CODE" -eq 0 ] && [ "$OUT" = "$VERSION" ]; then
+            already=true
+          elif printf '%s' "$OUT" | grep -q E404; then
+            already=false
+          else
+            echo "::error::Could not tell whether $NAME@$VERSION is published: $OUT"
+            exit 1
+          fi
+          if [ "$already" != "$BUILD_ALREADY" ]; then
+            echo "::error::npm now says already=$already, but the build job said already=$BUILD_ALREADY. Start a fresh run."
+            exit 1
+          fi
+          if [ "$already" = true ]; then
+            echo "$NAME@$VERSION is already published; skipping."
+            echo "upload=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "upload=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        if: steps.npm.outputs.upload == 'true'
         with:
           node-version: '24'
           registry-url: 'https://registry.npmjs.org'
           package-manager-cache: false
       # Trusted publishing needs npm 11.5.1 or later; pinned so a release never meets a new npm.
-      - run: npm install -g npm@11.19.1
-      - run: npm ci
-      - run: npm test
-      - run: npm audit --audit-level=high
-      - name: Publish to npm
+      - if: steps.npm.outputs.upload == 'true'
+        run: npm install -g --ignore-scripts npm@11.19.1
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        if: steps.npm.outputs.upload == 'true'
+        with:
+          repository: chrismessina/raycast-harness
+          ref: ${{ env.RX_HARNESS_SHA }}
+          path: .rx-release
+          persist-credentials: false
+      - name: Require the harness checkout to be the pinned commit
+        if: steps.npm.outputs.upload == 'true'
+        run: |
+          test "$(git -C .rx-release rev-parse HEAD)" = "$RX_HARNESS_SHA" || { echo "::error::the harness checkout is not $RX_HARNESS_SHA"; exit 1; }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: steps.npm.outputs.upload == 'true'
+        with:
+          name: dist
+          path: ${{ runner.temp }}/dist-artifact
+      # The harness's own parser validates the whole archive before writing anything into dist/.
+      - name: Unpack dist/ into this checkout
+        if: steps.npm.outputs.upload == 'true'
+        run: node .rx-release/scripts/dist-archive.mjs unpack "$RUNNER_TEMP/dist-artifact/dist.tar" dist
+      # --ignore-scripts skips prepack's rebuild: the unpacked dist/ is the tested build output.
+      # Trusted publishing: `id-token: write` above lets npm exchange GitHub's OIDC token for a
+      # short-lived publish credential, and provenance names this run.
+      - name: Upload to npm (trusted publishing)
+        if: steps.npm.outputs.upload == 'true'
         env:
-          # Trusted publishing: `id-token: write` above lets npm exchange GitHub's OIDC token for a
-          # short-lived publish credential, and provenance is generated automatically.
-          RELEASE_TAG: ${{ github.event.release.tag_name || github.ref_name }}
-          PRERELEASE: ${{ github.event.release.prerelease }}
+          # Set only on a release event; the version decides the dist-tag, and a release whose
+          # prerelease flag disagrees with it stops here instead of landing on the wrong tag.
+          RELEASE_PRERELEASE: ${{ github.event.release.prerelease }}
         run: |
           VERSION="$(node -p "require('./package.json').version")"
-          NAME="$(node -p "require('./package.json').name")"
-          if [ "$RELEASE_TAG" != "v$VERSION" ]; then
-            echo "Release tag $RELEASE_TAG does not match package version v$VERSION."
+          case "$VERSION" in *-*) dist_tag=next ;; *) dist_tag=latest ;; esac
+          if [ -n "$RELEASE_PRERELEASE" ] && [ "$RELEASE_PRERELEASE" != "$( [ "$dist_tag" = next ] && echo true || echo false)" ]; then
+            echo "::error::the GitHub release says prerelease=$RELEASE_PRERELEASE, but version $VERSION would go to '$dist_tag'; a prerelease needs a version with a hyphen (and the reverse)"
             exit 1
           fi
-          # Published, confirmed absent (E404), or unknown; unknown stops rather than upload blind.
-          set +e; OUT="$(npm view "$NAME@$VERSION" version 2>&1)"; CODE=$?; set -e
-          if [ "$CODE" -eq 0 ] && [ "$OUT" = "$VERSION" ]; then
-            echo "$NAME@$VERSION is already published — skipping."
-          elif ! printf '%s' "$OUT" | grep -q E404; then
-            echo "::error::Could not tell whether $NAME@$VERSION is published: $OUT"
-            exit 1
-          elif [ "$PRERELEASE" = "true" ]; then
-            npm publish --provenance --tag next
-          else
-            npm publish --provenance
-          fi
+          npm publish --ignore-scripts --registry https://registry.npmjs.org/ --access public --provenance --tag "$dist_tag"
