@@ -4,7 +4,7 @@ A secure, preference-driven logger for Raycast extensions with automatic redacti
 
 ## Features
 
-- **Automatic Redaction**: Sanitizes passwords, tokens, API keys, emails, and 2FA codes
+- **Automatic Redaction**: Sanitizes passwords, tokens, API keys, and 2FA codes; strict redaction also masks emails
 - **Preference-Driven**: Respects Raycast extension's `verboseLogging` preference
 - **Type-Safe**: Full TypeScript support with comprehensive type definitions
 - **Flexible**: Singleton pattern with support for custom configurations
@@ -19,6 +19,8 @@ A secure, preference-driven logger for Raycast extensions with automatic redacti
 npm install @chrismessina/raycast-logger
 ```
 
+Requires Node 22 or later (declared in `engines`). `@raycast/api` 2.x itself declares `>=22.22.2`.
+
 ## Quick Start
 
 ### 1. Add Preference to Your Extension
@@ -32,9 +34,9 @@ In your `package.json`, add a `verboseLogging` preference:
       "name": "verboseLogging",
       "type": "checkbox",
       "required": false,
-      "title": "Verbose Logging",
-      "label": "Enable detailed logging",
-      "description": "Show detailed logs in the console for debugging",
+      "title": "Debug Logging",
+      "label": "Enable extra diagnostics in the console",
+      "description": "Show detailed logs in the console for debugging.",
       "default": false
     }
   ]
@@ -65,7 +67,7 @@ import { logger } from "@chrismessina/raycast-logger";
 
 // These only log if verboseLogging preference is enabled
 logger.log("User logged in", {
-  email: "user@example.com",  // Automatically redacted to "u***@example.com"
+  email: "user@example.com",  // Left readable; masked to "u***@example.com" under strict redaction
   password: "secret123"        // Automatically redacted to "***"
 });
 logger.debug("Detailed diagnostics", { cache: "hit" });
@@ -94,12 +96,12 @@ The logger automatically redacts sensitive information:
 
 ```typescript
 logger.log("Auth attempt", {
-  email: "user@example.com",      // -> "u***@example.com"
+  email: "user@example.com",      // -> unchanged (strict: "u***@example.com")
   password: "mypassword",         // -> "***"
   token: "abc123def456",          // -> "***"
   apiKey: "sk_live_123456",       // -> "***"
   code: "123456",                 // -> "******"
-  bearerToken: "Bearer xyz789"    // -> "Bearer ***"
+  bearerToken: "Bearer xyz789"    // -> "***" (a credential key masks whole)
 });
 ```
 
@@ -108,14 +110,31 @@ logger.log("Auth attempt", {
 Standard redaction is keyed on *names* — `password`, `token`, `?access_token=`. It
 cannot see a sensitive value under an unremarkable name: `?sid=…`, `?u=…`, a document
 id in a query string. Strict redaction is the blunt answer for that case: every URL
-**query string and fragment** is replaced by a marker, on top of everything standard
-does.
+**query string and fragment** is replaced by a marker, and every **email address** is
+partially masked, on top of everything standard does.
 
 ```typescript
 logger.log("GET https://api.example.com/v1/items/abc123?page=2&sid=SECRET");
 // standard -> GET https://api.example.com/v1/items/abc123?page=2&sid=SECRET
 // strict   -> GET https://api.example.com/v1/items/abc123?***
+
+logger.log("invite sent", { email: "alice@example.com", note: "cc bob@example.com" });
+// standard -> invite sent { email: 'alice@example.com', note: 'cc bob@example.com' }
+// strict   -> invite sent { email: 'a***@example.com', note: 'cc b***@example.com' }
 ```
+
+Emails are strict-only because email-shaped text is not always personal data: a
+Mastodon handle is `user@instance`, and masking it destroys the thing being
+diagnosed. Under strict an email is masked wherever it appears: free text, any
+structured value, property names, and inside a URL, path included
+(`https://h/u/alice@example.com` → `https://h/u/a***@example.com`). The first
+character and the domain stay visible for support triage.
+
+One exception holds at every level for free text and ordinary keys: a local part that itself looks like an encoded
+secret (20+ base64 characters with a digit, or 32+ hex characters) is masked by that
+rule, so `aB3cD4eF5gH6iJ7kL8mN@example.com` prints as `***@example.com` even under
+standard. It has the same shape as `token@host` in a non-http URL, and the secret rule
+wins.
 
 It is **off by default**, because a query string is often the thing being diagnosed.
 A debug log that omits the input is not a safer log; it is a useless one. The person
@@ -129,8 +148,8 @@ preference**. Add it to your `package.json` next to `verboseLogging`:
   "type": "checkbox",
   "required": false,
   "title": "Strict Redaction",
-  "label": "Also hide URL query strings and fragments in logs",
-  "description": "Enable before reproducing an issue, then share only the lines written afterward. Masks every URL query string and fragment, including values that automatic redaction cannot recognize by name. Does not change lines already in the console.",
+  "label": "Also hide email addresses, URL query strings and fragments in logs",
+  "description": "Turn on before reproducing an issue, then share only the new log lines.",
   "default": false
 }
 ```
@@ -154,7 +173,8 @@ configured level is used, *including* `false`; that is a fallback to the author'
 policy, not fail-closed.
 
 **Exact behavior.** Query and fragment are masked independently, each to a single
-marker; userinfo and path are untouched; everything standard masks is still masked:
+marker; userinfo and path are untouched except for any email address in them;
+everything standard masks is still masked:
 
 | Input | Strict output |
 | --- | --- |
@@ -164,10 +184,11 @@ marker; userinfo and path are untouched; everything standard masks is still mask
 | `https://h/p?next=https://i/cb?t=1` | `https://h/p?***` |
 | `https://user:secret@h/p?q=1` | `https://***:***@h/p?***` |
 | `https://h/p/q` | `https://h/p/q` |
+| `https://h/u/alice@example.com` | `https://h/u/a***@example.com` |
 
 This applies wherever a URL can reach the console: message strings, structured
 values under any key, `URL` instances, `Error` messages and stacks, `RegExp` sources,
-property *names*, the prefix, step identifiers, and `inspect()` labels. Two known
+property *names*, the prefix, the `showContext` file name, step identifiers, and `inspect()` labels. Two known
 limits are inherited from the URL matcher and are pinned by tests rather than fixed:
 an IPv6 host (`https://[::1]/…`) is not recognized as a URL, and a `)` inside a query
 ends the match early.
@@ -341,7 +362,7 @@ new Logger(config?: LoggerConfig)
 |--------|------|---------|-------------|
 | `isVerboseEnabled` | `() => boolean` | Uses preferences | Custom function to check if verbose logging is enabled |
 | `prefix` | `string` | `""` | Prefix to add to all log messages |
-| `enableRedaction` | `boolean \| "standard" \| "strict"` | `true` | Redaction level. `true` and `"standard"` are the same; `"strict"` also masks URL query strings and fragments (see [Strict Redaction](#strict-redaction)); `false` disables redaction. The `strictRedaction` user preference overrides this. |
+| `enableRedaction` | `boolean \| "standard" \| "strict"` | `true` | Redaction level. `true` and `"standard"` are the same; `"strict"` also masks URL query strings, fragments and emails (see [Strict Redaction](#strict-redaction)); `false` disables redaction. The `strictRedaction` user preference overrides this. |
 | `showTimestamp` | `boolean` | `false` | Include ISO timestamps in output |
 | `showContext` | `boolean` | `false` | Include file:line context (LLM-friendly) |
 | `colorize` | `boolean` | `true` | Enable ANSI color codes |
@@ -373,7 +394,16 @@ Redaction works two ways: **by key name** (for object properties in `args` and `
 - **Passwords / secrets**: `password`, `pass`, `pwd`, `secret`, `applepassword`, `apple_password`, `clientSecret`, `privateKey`, `signingKey`
 - **Tokens / API keys**: `token`, `auth`, `authorization`, `bearer`, `key`, `apiKey`, `accessToken`, `apiToken`, `refreshToken`, `idToken`, `oauthToken`
 - **2FA codes**: `code`, `otp`, `2fa`, `twofactor`, `two_factor`, `verificationCode`, `oneTimeCode` → masked to `******` (numeric codes become `0`)
-- **Identifiers** (partially masked): `email`, `appleid`, `apple_id`, `username`, `user` → e.g. `u***@example.com`
+
+A bare `key` is masked whatever its value, because `{ key: "sk-…" }` is a common way to
+log a credential. That includes a React row key or a map key logged as `{ key: "current-search" }`:
+name such fields `rowKey`, `cacheKey`, or `sortKey`, which stay readable.
+
+Email addresses are not key-based: before 2.0.0, `email`, `appleid`, `username`, and
+`user` were partially masked at every level. They are now masked only under
+[strict redaction](#strict-redaction), like any other email. Values under those four
+keys get every string rule except the base64/hex heuristic, so a username such as
+`alexandermessina2024` stays readable while `user: "token=abc"` still masks.
 
 Key matching is **case-insensitive** and treats camelCase, snake_case, kebab-case, and space-separated spellings consistently. Credential keys are masked regardless of whether their value is a string, number, boolean, or object — an object parked under a credential key is masked whole, never traversed.
 
@@ -394,7 +424,7 @@ Matching works on three rules, in order: an exact whole-key match; the **head no
 
 **The same function decides for both paths.** Message-level redaction (`token=...` in a log string) and structured redaction (`{ token: ... }`) consult one shared rule, so they cannot disagree about what counts as a credential. One exception: key names longer than 512 characters are matched in structured data but not in messages — a deliberate cap that keeps the message matcher linear on adversarial input.
 
-The distinction between "head only" and "anywhere" is deliberate. `pass` and `auth` qualify only as a head, so `DB_PASS` masks while `passThrough` and `authFlow` do not. `key` and `code` never qualify as compound terms at all — masking `cacheKey` or `error.code` would destroy exactly the diagnostics this package exists to preserve — though both still mask on an exact whole-key match.
+The distinction between "head only" and "anywhere" is deliberate. `pass` and `auth` qualify only as a head, so `DB_PASS` masks while `passThrough` and `authFlow` do not. `key` and `code` never qualify as compound terms at all — masking `cacheKey` or `error.code` would destroy exactly the diagnostics this package exists to preserve. A bare `key` masks whole; a bare `code` masks a string only when it is 4–8 digits (`ENOENT` stays readable), and any number or bigint value under it becomes `0` (`code: 404` → `0`).
 
 The cost is accepted knowingly: `cancellationToken` and `refreshTokenExpiresAt` are masked despite not being secrets. Masking a non-secret loses a diagnostic; missing a secret leaks it.
 
@@ -403,9 +433,10 @@ The cost is accepted knowingly: `cancellationToken` and `refreshTokenExpiresAt` 
 - **Labeled secrets**: `password=...`, `token: ...`, `secret=...`, and env-style `NPM_TOKEN=...` → value masked
 - **Bearer tokens**: `Bearer <token>` → `Bearer ***`
 - **Labeled 2FA codes**: `code: 1234`, `otp=567890` → digits masked
-- **Emails**: partially masked (e.g., `u***@example.com`)
+- **Emails** (strict only): partially masked (e.g., `u***@example.com`), including inside URLs
 - **Long hex strings**: 32+ characters containing both digits and hexadecimal letters (potential tokens/hashes)
 - **Base64-like strings**: 20+ characters in complete base64 blocks with a digit, `+`, `/`, or padding signal
+- **Base64url-like tokens** (only letters, digits, `_` and `-`, with at least one `_` or `-`): judged as one token. If the base64 rule above would mask any part of it, the whole token is masked (`ghp_…` → `***`, not `ghp_***`), unless it is the entire string and its length is 4n+1, which unpadded base64url never is. A 21-character nanoid logged as a value on its own (`{ id: "_aB3…mN" }`, or the whole message) therefore stays readable; the same nanoid inside a sentence (`row _aB3…mN`) is masked, because an earlier rule may have cut it out of a longer secret, so its length proves nothing. UUIDs and anything the base64 rule never matched stay readable everywhere
 
 Benign URLs are preserved byte-for-byte and excluded from the hex/base64 patterns. Userinfo credentials and sensitive query or fragment parameters such as `access_token`, `api_key`, `client_secret`, and `password` are masked in whole URLs and URLs embedded in messages. `?`, `&`, `#`, and `;` all delimit parameters, so a credential in a **nested** URL (`?redirect=https://idp/cb?access_token=...`) or after a semicolon is masked rather than hidden inside the outer parameter's value. Under [strict redaction](#strict-redaction) the whole query and fragment are masked regardless of parameter name.
 

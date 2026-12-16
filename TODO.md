@@ -5,160 +5,49 @@ Working task list. The **authoritative design** lives in
 `.github/.private/docs/HANDOFF-2.0.md`. This file is the checklist those two feed —
 when it disagrees with the proposal, the proposal wins and this file needs updating.
 
----
-
-# Now: 1.5.0 — strict redaction (branch `release/1.5`)
-
-**Decided 2026-09-06 (Chris, option B):** 1.5.0 ships *before* 2.0, on its own branch.
-The strict-redaction change is additive for **constructor inputs** — every existing
-`new Logger({ enableRedaction: true })` and `false` keeps compiling, which is what the v2
-compatibility contract promises — so the field becomes `boolean | "standard" | "strict"`
-and earns no major. One narrow break is accepted: a consumer that reads
-`config.enableRedaction` *back out* of a `LoggerConfig` into a `boolean` variable stops
-compiling. No fleet extension does that (they only construct), and it goes in the
-changelog. Landing 1.5 separately keeps a redaction-policy change out of the same release
-as the emission-pipeline rewrite; a leak in `2.0.0-next.1` would otherwise have two
-suspects. The original argument is in the Deferred section below ("Strict redaction as
-a user preference"), now promoted; where that section's sketch disagrees with this one,
-this one wins.
-
-Branches: `release/1.5` for everything in this section, `release/2.0` for Phase 1. Both cut
-from `main` at `9bf1488`. 1.5 merges to `main` first; 2.0 rebases onto it and designs
-`ResolvedLoggerConfig` with a resolved redaction level from the start.
-
-## Strict redaction — design decisions (settled, build to these)
-
-1. **Two rules, ship one.** Strict = mask URL **query and fragment**. Same intent as
-   digger's `redactUrlForLog` (`raycast-digger/src/utils/urlUtils.ts:146-153`, origin +
-   pathname), but not the same output: the logger keeps the caller's original formatting
-   and userinfo masking (`src/redaction.ts:339-340`), never re-serializes through `URL`,
-   and leaves a marker. Masking "long opaque path segments" is a *classification
-   bound* — the trap four Codex rounds and the 1.4.0 karakeep bug taught — and does
-   **not** ship in 1.5. If it ever does, it is a separate line item with a stated
-   discriminator and both-direction tests.
-2. **Marker, not silence — exact outputs.** Query and fragment are masked
-   *independently*, each to a single marker, and the fragment is whatever follows the
-   first `#` even if it contains `?`:
-   | input | strict output |
-   | --- | --- |
-   | `https://h/p?a=1&sid=x` | `https://h/p?***` |
-   | `https://h/p#sec` | `https://h/p#***` |
-   | `https://h/p?a=1#sec` | `https://h/p?***#***` |
-   | `https://h/p?` (empty query) | `https://h/p?***` |
-   | `https://h/p?next=https://i/cb?t=1` | `https://h/p?***` (the nested URL is query content and goes with it) |
-   | `https://u:s@h/p?q=1` | `https://***:***@h/p?***` |
-   | `https://h/p;token=x` | `https://h/p;token=***` (standard already masks this — strict is a **superset** of standard, so standard runs first and strict only replaces the query/fragment runs) |
-   The URL run itself is whatever the existing extractor matched
-   (`/https?:\/\/[^\s"'<>\])}]+/gi`, `src/redaction.ts:466`). Its known boundaries are
-   inherited, not fixed here: an IPv6 host (`https://[::1]/p?sid=x`) is not recognized
-   as a URL at all, and a `)` inside a query ends the run early. Both are pre-existing
-   standard-mode limits; pin them with tests that document current output so a later
-   change is deliberate.
-3. **Preference is declared per extension.** Raycast reads preferences from the
-   extension manifest; the package cannot inject one. README ships a paste-in block
-   (`strictRedaction`, checkbox, default `false`), and the `develop` house style gains a
-   line for it. This closes the "manifest or package?" open question.
-4. **Precedence is one rule, resolved once per call.** Effective level = `"strict"` when
-   the user preference is on, otherwise the configured value (`false` | `"standard"` |
-   `"strict"`; `true` ≡ `"standard"`). The preference wins even over a configured
-   `false` — the user's privacy control beats the author's convenience. Children inherit
-   the configured value through `child()`'s spread (`src/logger.ts:463`) and read the
-   preference themselves, so a preference flipped mid-session takes effect on the next
-   call of every logger; there is no per-child opt-out. If `getPreferenceValues` throws,
-   the level **falls back to the configured value** — which can be `false`, so this is
-   *not* fail-closed and must be stated as such in the README. Read the preference the
-   same way `verboseLogging` is read. The two verbosity-failure diagnostics differ on
-   purpose: when the *preference read* fails (`defaultVerboseCheck`) the diagnostic uses
-   the configured level, because the preference is what just failed; when the *author's
-   custom callback* fails (`isVerboseEnabled`) the preference is still readable, so the
-   effective level applies. Codex round 1 caught the second case.
-5. **Thread it, never store it — the full chain.** `redactString(input, options?)` and
-   `sanitizeArgs(args, options?)` gain `{ level: "standard" | "strict" }` (2.0 extends the
-   same object with `additionalSensitiveKeys`). **No module-level mode flag** — two
-   loggers in one extension would fight. The option must reach every place a string can
-   be emitted, and the current code has more of them than the three obvious ones:
-   - `sanitizeArgs` → `redactedClone` → `safeTree` (recursive) → `redactByKey`
-     (`src/redaction.ts:663`) → `redactString`. **`redactByKey`'s identifier branch
-     returns `maskEmail(value)` only** (`src/redaction.ts:547-548`), so today
-     `{ user: "https://h/p?sid=x" }` never sees URL redaction. Under strict that branch
-     must also run the URL pass; under standard it stays byte-identical.
-   - `errorToTree` calls `redactString` directly for `name`, `message`, `stack`
-     (`src/redaction.ts:595-598`) and recurses for `cause`/`errors`.
-   - the `RegExp` and `URL` built-in branches (`src/redaction.ts:691-694`).
-   - Logger sites: `safeText` (prefix, `step` id, `inspect` label), `processLogData`,
-     `inspect` (its own `catch` has no known trigger under redaction — the guarded
-     clone converts every throw to the marker before `JSON.stringify` runs; it is
-     reachable only with `enableRedaction: false` on a cyclic value), and the two
-     verbosity-failure diagnostics above. Line numbers deliberately omitted — grep the function names.
-   - Found by Codex rounds 1–2, all now fixed and pinned in `test/strict.test.mjs`:
-     top-level functions/symbols returned raw by `sanitizeArgs`; `RegExp` sources hide
-     URLs behind `\/`; the withheld marker interpolated a hostile `Symbol.toStringTag`
-     (now fixed text, `WITHHELD`); property *names* that are URLs; a throwing function
-     `name` getter escaping as an exception.
-
-`safe()` composition is moot until `safe()` exists. Record only: strict must not
-preclude a per-value override later.
-
-## 1.5.0 checklist
-
-- [ ] **Witnessed red first — paste the raw failing output before touching `src/`.**
-      Every test asserts a **positive** half (the marker is present, or a diagnostic
-      sibling survived) as well as the absence; do not treat the existing suite as
-      preservation coverage — it has absence-only cases (`test/redaction.test.mjs:78`,
-      `:500-501`, `:577`, `:589`, `:635` among others). Exact-output tests for:
-      - every row of the table in decision 2, as a message string, as `{ url }` in args,
-        as a `URL` instance in args, inside an `Error` message and `stack`, and under
-        an identifier key (`{ user: … }`, `{ email: … }`);
-      - the IPv6 and `)` boundary cases, pinning current output;
-      - standard mode byte-identical to 1.4.0 on every fixture above (run the same
-        fixtures with `level: "standard"` and diff against 1.4.0 output captured once);
-      - `true` ≡ `"standard"`, `false` still returns raw args;
-      - preference `true` overrides configured `"standard"` **and** configured `false`,
-        across message, args, prefix, `step`, `inspect`, and the inspect fallback;
-      - preference read failure falls back to the configured value, including `false`;
-      - a child created before the preference flips observes the flip on its next call;
-      - two `Logger` instances at different levels in one process do not leak into each
-        other (interleaved calls);
-      - input objects are not mutated.
-- [ ] `LoggerConfig.enableRedaction: boolean | "standard" | "strict"`;
-      `LoggerPreferences.strictRedaction?: boolean`. Note the read-back caveat in the
-      changelog.
-- [ ] Options argument on `redactString` / `sanitizeArgs`, threaded through the full
-      chain in decision 5.
-- [ ] `redactUrl` strict branch per decision 2: run standard first, then replace the
-      query run and the fragment run with their markers.
-- [ ] Logger: resolve the effective level once per call and pass that one value to
-      every site in decision 5.
-- [ ] `redactByKey` docstring at `src/redaction.ts:515-516` and `:562` — delete the
-      "safe to use as JSON.stringify replacer" sentences. Three sessions flagged it.
-- [ ] Drop source maps from the tarball. `files` is `["dist", "SECURITY.md"]`
-      (`package.json:9-12`) with no `.map` entry to remove, so the mechanism is: set
-      `sourceMap` and `declarationMap` to `false` in `tsconfig.json:7-8`, and add
-      `"!dist/**/*.map"` to `files` so a stale local build cannot pack them either. Size
-      basis, unpacked: 26,795 of 106,786 bytes (≈25%); the 32,828 figure is the
-      *compressed* tarball and must not be compared against it.
-- [ ] **New** packing test (none exists — `test/*.mjs` never inspects package
-      contents; CI only runs `npm pack --dry-run`): `npm pack --json` and assert no
-      `.map`, nothing under `.github/`, and that `dist/index.js` + `dist/index.d.ts` are
-      present.
-- [ ] README: config table row, preference paste-in block, a strict-mode section with
-      the table from decision 2, the fallback-is-not-fail-closed note, and the digger
-      rationale in two sentences (local; the control belongs at the moment of sharing).
-- [ ] CHANGELOG 1.5.0. Codex review with the claimed-closed list. Then the release
-      mechanics in `AGENTS.md`.
-- [ ] **Fleet rollout to 1.5 — hold lifted (option B).** Once 1.5.0 is on npm, bump the
-      seven below `^1.4` using the per-repo procedure in the rollout section below.
-      `digger` additionally declares the preference. Whether digger then deletes
-      `redactUrlForLog` is **digger's decision, not made here**: with the preference off
-      by default, deleting it re-exposes query strings at its 14 warn/error sites, which
-      is exactly what its own `AGENTS.md:149-157` argues is usually the right trade but
-      still a change in default behavior.
-- [ ] Update `dep-gates.md` floor to `^1.5` when published.
+> **Renumbered 2026-12-09 (Chris, option A):** 2.0.0 is now the strict-only email
+> release below, and the transport work that this file and `v2-proposal.md` call
+> "2.0 / 2.1 / 2.2" moves to **3.0 / 3.1 / 3.2**. Same reason as 1.5: keep a
+> redaction-policy change out of the emission-pipeline rewrite. `v2-proposal.md` was
+> renumbered to 3.x on 2026-12-15 (its file name stays), and the empty `release/2.0`
+> branch was deleted the same day (it had no commits of its own).
 
 ---
-# Next: the 2.x series (branch `release/2.0`)
 
-2.0.0 is **Phase 1 alone — the record/transport foundation.** Phase 2 (the bounded
+# Now: 2.0.0 — emails become strict-only
+
+Chris, 2026-12-09: *"Removing emails should be covered by STRICT redaction, rather
+than redacted by default IMO, since email-style identifiers aren't always PII, like in
+the case of Mastodon usernames."* Decisions the same day: key-based email masking goes
+strict-only too (1A); it ships as a major (2B); the nanoid fix and the Node 22 floor
+ride along; bare `key` stays masked and is documented.
+
+- [x] Standard leaves emails readable, in text and under `email`/`appleid`/`username`/`user`.
+- [x] Strict masks emails everywhere, including a URL path.
+- [x] Identifier keys get full string redaction (closes the `user: "token=abc"` leak).
+- [x] Base64url tokens judged whole (nanoid fix, below).
+- [x] `engines.node >=22`, `@types/node ^22`.
+- [x] README `key` note; `strictRedaction` label names email addresses.
+- [ ] Release 2.0.0 through `release.yml`.
+- [ ] House Style: `logger-strict-redaction` rule and the fleet's Strict Redaction
+      label copy now name emails; `dep-gates.md` floor moves to `^2.0.0`.
+- [ ] Consumer rollout: a consumer that relied on default email masking must ship the
+      `strictRedaction` preference or set `enableRedaction: "strict"`. Check each
+      extension that logs user records (raycast-bookface masks emails itself in
+      `src/lib/yc.ts` `summarizePayload` today; reconsider once on 2.0). Use the per-repo procedure under "Consumer rollout" below.
+      **Still behind from the 1.5 rollout, bump straight to 2.0:** `raycast-brew` (1.4.0),
+      `raycast-threads-client` (1.0.0), `raycast-tesla-energy` (1.2.2); the last two are
+      below the 1.3.0 `sanitizeArgs` fail-open fix.
+- [x] Clean cut (Chris, 2026-12-15): every uncommitted edit ships in 2.0, the 1.5.0
+      checklist is filed under Shipped, QUICKSTART/AGENTS copy matches House Style.
+- [ ] **2.0.1:** TypeScript 5.9 → 7 (Chris 1a, 2026-12-15). Dev-only, so consumers never
+      see it; gate on byte-identical `dist/` against 2.0.0.
+
+---
+
+# Next: the 3.x series (no branch yet: cut `release/3.0` from `main` when Phase 1 starts)
+
+3.0.0 is **Phase 1 alone — the record/transport foundation.** Phase 2 (the bounded
 walker) already shipped in 1.3.0, so the major bump rests on transports replacing
 direct `console` calls as the emission path, not on the normalizer.
 
@@ -193,12 +82,12 @@ implementation time rather than design time.
       Shipped in 1.3.0 across README, JSDoc, and QUICKSTART, with the
       Store-suppression caveat.
 - [ ] Audit consumers and repo history for deep `dist/*` imports (same as above).
-- [ ] Decide the supported **Node and TypeScript** floors, after confirming Raycast's
+- [ ] Decide the supported **TypeScript** floor (Node is settled: 2.0.0 declares `>=22`), after confirming Raycast's
       current runtime and bundler requirements. `@raycast/api` 2.x declares
-      `engines: node >=22.22.2`; this package declares no `engines` at all, and CI
+      `engines: node >=22.22.2`; this package declared no `engines` at all (2.0.0 adds `>=22`), and CI
       runs 22 and 24.
 
-## 2.0.0 — Phase 1: record and transport foundation
+## 3.0.0 — Phase 1: record and transport foundation
 
 - [ ] Add `LogLevel`, `LogRecord`, `LoggerTransport`, and `ConsoleTransport` in
       focused modules; define and test the sanitized `LogRecord` contract.
@@ -226,7 +115,7 @@ implementation time rather than design time.
 - [ ] Resolve the published source-map question (see below).
 - [ ] Write the migration guide, leading with `createConsoleTransport()`.
 - [ ] Dogfood prereleases (`next` dist-tag) in representative extensions.
-- [ ] Publish 2.0.0 with migration, security, and compatibility notes.
+- [ ] Publish 3.0.0 with migration, security, and compatibility notes.
 
 Already done, carried from the proposal's checklist so it is not re-planned:
 
@@ -236,13 +125,13 @@ Already done, carried from the proposal's checklist so it is not re-planned:
       `test/redaction.test.mjs:763`. Getters are intentionally still invoked, so
       there is no getter change to pin.)
 
-## 2.1.0 — Phase 3: ergonomics
+## 3.1.0 — Phase 3: ergonomics
 
 - [ ] Lazy logging and inspection methods.
 - [ ] Inherited context via `child(prefix, context)` and `withContext`.
 - [ ] Operation spans; implement `time` on the shared timing primitive.
 
-## 2.2.0 — Phase 4: Raycast integration
+## 3.2.0 — Phase 4: Raycast integration
 
 - [ ] Raise the peer floor to whatever Phase 0 determined.
 - [ ] Lazy, injectable Raycast environment context.
@@ -252,12 +141,30 @@ Already done, carried from the proposal's checklist so it is not re-planned:
 
 - [x] ~~Published source maps.~~ Moved to the 1.5.0 checklist (2026-09-06).
 - [x] ~~`redactByKey`'s docstring is a trap.~~ Moved to the 1.5.0 checklist (2026-09-06).
-- [ ] **`.github/.private/` is gitignored but the `files` allowlist is what keeps it
-      out of the tarball.** A packing test asserts its absence; keep that test.
+- **Standing rule: `.github/.private/` is gitignored, but the `files` allowlist is what
+  keeps it out of the tarball.** A packing test asserts its absence; keep that test.
+- [x] **The base64 rule masks nanoid ids (found 2026-11-29, google-search debug trace).** Fixed in 2.0.0 for a nanoid that is the entire string value (`{ id }`, a bare argument); one inside a sentence is masked whole (Chris chose this scope, 2026-12-10: an exemption decided on rewritten text leaked in Codex round 3).
+      `redactString` turns a 21-character nanoid into `_***` or `***-x` when a `_` or `-`
+      splits off a run of exactly 20 base64 characters. The rule at `src/redaction.ts:474`
+      (`(?:[A-Za-z0-9+/]{4}){5,}`) excludes `_` and `-` from its alphabet, so they act as
+      word boundaries, and the leftover run passes the letter-plus-digit test. Reproduced
+      on 1.5.0 `dist` with made-up ids:
+      `"_aB3cD4eF5gH6iJ7kL8mN"` → `"_***"`, `"aB3cD4eF5gH6iJ7kL8mN-x"` → `"***-x"`;
+      the unsplit `"aB3cD4eF5gH6iJ7kL8mNo"` passes untouched. Effect: a debug trace keyed
+      on React row ids loses roughly one id in several, and the masked one is the row you
+      were trying to follow. Likely fix: treat `_` and `-` as part of the token on both
+      sides (base64url), so the run is judged as the whole 21-char id, which then falls
+      outside the 4-char-group length. Needs both-direction tests: nanoid/base64url ids
+      stay visible, and a real base64 secret next to `_` or `-` (`key_<b64>`) stays masked.
+- [x] **A field named `key` is masked whatever its value (same trace, 2026-11-29).** Kept masked, documented in the README (Chris, 2026-12-09).
+      Logging `{ key: "current-search" }` printed `key: '***'`, so a React row key, a
+      cache key, or a map key can't be traced. Probably the key-name list treats bare
+      `key` like `apiKey`. Decide whether bare `key` should stay sensitive. If it does,
+      document it in the README so callers name such fields `rowKey`/`cacheKey`.
 
 ---
 
-# Deferred — not in 2.0 scope
+# Deferred — not in 3.0 scope
 
 ## Opt-out for known-safe output (added 2026-08-11)
 
@@ -325,7 +232,7 @@ heuristic still keeps ~1.7% of bare slash-bearing secrets, and that is the class
 ## Strict redaction as a user preference (added 2026-09-05) — PROMOTED to 1.5.0
 
 **Status (2026-09-06):** no longer deferred. Scheduled as 1.5.0; the settled design
-decisions are in the "Now" section at the top. This section is kept for the argument.
+decisions are under "Shipped in 1.5.0" below. This section is kept for the argument.
 
 **Raised by:** Chris, 2026-09-05, off the back of writing digger's `AGENTS.md`.
 
@@ -377,7 +284,7 @@ at the moment of sharing, which is a user action, which means a preference.
 - **Cost is one checkbox per consuming extension.** Real, and the reason this is a
   preference rather than always-on.
 
-### Sketch (not authoritative — SUPERSEDED by the settled decisions at the top of this file; the "long opaque path segments" rule below was rejected)
+### Sketch (not authoritative — SUPERSEDED by the settled decisions under "Shipped in 1.5.0" below; the "long opaque path segments" rule below was rejected)
 
 ```ts
 // LoggerPreferences
@@ -402,7 +309,7 @@ nobody would flag. *(Correction 2026-09-06: it does not cover the `toJSON` reloc
 a bare secret onto an innocent key — that is closed by never invoking `toJSON`, not by
 URL stripping.)*
 
-### Open questions (all three answered in the settled decisions at the top; kept for the reasoning)
+### Open questions (all three answered in the settled decisions under "Shipped in 1.5.0"; kept for the reasoning)
 
 - Does strict mode subsume `redactUrlForLog` outright, letting `digger` delete its helper
   and its ~20 inconsistent call sites? Probably, and that is most of the value — but
@@ -414,7 +321,21 @@ URL stripping.)*
   ship a documented preference block consumers paste in? The latter is less work per
   consumer and keeps the copy consistent, which matters for a privacy control.
 
-## Consumer rollout — hold LIFTED, target is 1.5 (updated 2026-09-06)
+## #shelf — Rampart Edge PII model (dropped 2026-10-16)
+
+https://ndstudio.gov/posts/introducing-rampart-edge · https://huggingface.co/nationaldesignstudio/rampart-edge
+
+**Not the model.** 1.45 MB ONNX for `onnxruntime-web` (browser WASM; Node needs a native
+dep), async at 25–40 ms per call against a sync logger, ~50% catch on names and
+addresses alone, and a quantized classifier cannot be mutation-tested or reasoned
+about at the seam. **The salvageable piece is its deterministic validators** — Luhn
+for card numbers, SSN, routing numbers, IBAN; CC0, a few lines each, same shape as
+the existing hex/base64 pattern rules. Pull them in as a *strict-mode* candidate only
+when a real extension logs such a value; nothing in the fleet does today. An author who
+wants an ML gate gets a caller-supplied redactor hook in 2.x (beside
+`additionalSensitiveKeys`), not a dependency in core.
+
+## Consumer rollout — per-repo procedure (1.5 floor in `dep-gates.md` since 2026-09-15; reuse for 2.0)
 
 **Run this rollout once 1.5.0 is on npm, not before.** Chris's call, 2026-09-06 (option
 B): the seven below `^1.4` go to 1.5 rather than waiting for 2.0. The earlier hold
@@ -514,6 +435,162 @@ instead, where only a 4-8 digit run adjacent to the label is masked.
 ---
 
 # Shipped — kept for the analysis
+
+## Shipped in 1.5.0 (2026-09-06) — strict redaction
+
+*Checklist boxes ticked retroactively on 2026-12-15: 1.5.0 is on npm, source maps are off,
+`test/package.test.mjs` exists, and `dep-gates.md` moved to `^1.5` on 2026-09-15. The
+fleet rollout is the exception and stays open.*
+
+**Decided 2026-09-06 (Chris, option B):** 1.5.0 ships *before* 2.0, on its own branch.
+The strict-redaction change is additive for **constructor inputs** — every existing
+`new Logger({ enableRedaction: true })` and `false` keeps compiling, which is what the v2
+compatibility contract promises — so the field becomes `boolean | "standard" | "strict"`
+and earns no major. One narrow break is accepted: a consumer that reads
+`config.enableRedaction` *back out* of a `LoggerConfig` into a `boolean` variable stops
+compiling. No fleet extension does that (they only construct), and it goes in the
+changelog. Landing 1.5 separately keeps a redaction-policy change out of the same release
+as the emission-pipeline rewrite; a leak in `2.0.0-next.1` would otherwise have two
+suspects. The original argument is in the Deferred section above ("Strict redaction as
+a user preference"), now promoted; where that section's sketch disagrees with this one,
+this one wins.
+
+Branches: `release/1.5` for everything in this section, `release/2.0` for Phase 1 (deleted 2026-12-15; Phase 1 is now 3.0). Both cut
+from `main` at `9bf1488`. 1.5 merges to `main` first; 2.0 rebases onto it and designs
+`ResolvedLoggerConfig` with a resolved redaction level from the start.
+
+### Strict redaction — design decisions (settled, build to these)
+
+1. **Two rules, ship one.** Strict = mask URL **query and fragment**. Same intent as
+   digger's `redactUrlForLog` (`raycast-digger/src/utils/urlUtils.ts:146-153`, origin +
+   pathname), but not the same output: the logger keeps the caller's original formatting
+   and userinfo masking (`src/redaction.ts:339-340`), never re-serializes through `URL`,
+   and leaves a marker. Masking "long opaque path segments" is a *classification
+   bound* — the trap four Codex rounds and the 1.4.0 karakeep bug taught — and does
+   **not** ship in 1.5. If it ever does, it is a separate line item with a stated
+   discriminator and both-direction tests.
+2. **Marker, not silence — exact outputs.** Query and fragment are masked
+   *independently*, each to a single marker, and the fragment is whatever follows the
+   first `#` even if it contains `?`:
+   | input | strict output |
+   | --- | --- |
+   | `https://h/p?a=1&sid=x` | `https://h/p?***` |
+   | `https://h/p#sec` | `https://h/p#***` |
+   | `https://h/p?a=1#sec` | `https://h/p?***#***` |
+   | `https://h/p?` (empty query) | `https://h/p?***` |
+   | `https://h/p?next=https://i/cb?t=1` | `https://h/p?***` (the nested URL is query content and goes with it) |
+   | `https://u:s@h/p?q=1` | `https://***:***@h/p?***` |
+   | `https://h/p;token=x` | `https://h/p;token=***` (standard already masks this — strict is a **superset** of standard, so standard runs first and strict only replaces the query/fragment runs) |
+   The URL run itself is whatever the existing extractor matched
+   (`/https?:\/\/[^\s"'<>\])}]+/gi`, `src/redaction.ts:466`). Its known boundaries are
+   inherited, not fixed here: an IPv6 host (`https://[::1]/p?sid=x`) is not recognized
+   as a URL at all, and a `)` inside a query ends the run early. Both are pre-existing
+   standard-mode limits; pin them with tests that document current output so a later
+   change is deliberate.
+3. **Preference is declared per extension.** Raycast reads preferences from the
+   extension manifest; the package cannot inject one. README ships a paste-in block
+   (`strictRedaction`, checkbox, default `false`), and the `develop` house style gains a
+   line for it. This closes the "manifest or package?" open question.
+4. **Precedence is one rule, resolved once per call.** Effective level = `"strict"` when
+   the user preference is on, otherwise the configured value (`false` | `"standard"` |
+   `"strict"`; `true` ≡ `"standard"`). The preference wins even over a configured
+   `false` — the user's privacy control beats the author's convenience. Children inherit
+   the configured value through `child()`'s spread (`src/logger.ts:463`) and read the
+   preference themselves, so a preference flipped mid-session takes effect on the next
+   call of every logger; there is no per-child opt-out. If `getPreferenceValues` throws,
+   the level **falls back to the configured value** — which can be `false`, so this is
+   *not* fail-closed and must be stated as such in the README. Read the preference the
+   same way `verboseLogging` is read. The two verbosity-failure diagnostics differ on
+   purpose: when the *preference read* fails (`defaultVerboseCheck`) the diagnostic uses
+   the configured level, because the preference is what just failed; when the *author's
+   custom callback* fails (`isVerboseEnabled`) the preference is still readable, so the
+   effective level applies. Codex round 1 caught the second case.
+5. **Thread it, never store it — the full chain.** `redactString(input, options?)` and
+   `sanitizeArgs(args, options?)` gain `{ level: "standard" | "strict" }` (2.0 extends the
+   same object with `additionalSensitiveKeys`). **No module-level mode flag** — two
+   loggers in one extension would fight. The option must reach every place a string can
+   be emitted, and the current code has more of them than the three obvious ones:
+   - `sanitizeArgs` → `redactedClone` → `safeTree` (recursive) → `redactByKey`
+     (`src/redaction.ts:663`) → `redactString`. **`redactByKey`'s identifier branch
+     returns `maskEmail(value)` only** (`src/redaction.ts:547-548`), so today
+     `{ user: "https://h/p?sid=x" }` never sees URL redaction. Under strict that branch
+     must also run the URL pass; under standard it stays byte-identical.
+   - `errorToTree` calls `redactString` directly for `name`, `message`, `stack`
+     (`src/redaction.ts:595-598`) and recurses for `cause`/`errors`.
+   - the `RegExp` and `URL` built-in branches (`src/redaction.ts:691-694`).
+   - Logger sites: `safeText` (prefix, `step` id, `inspect` label), `processLogData`,
+     `inspect` (its own `catch` has no known trigger under redaction — the guarded
+     clone converts every throw to the marker before `JSON.stringify` runs; it is
+     reachable only with `enableRedaction: false` on a cyclic value), and the two
+     verbosity-failure diagnostics above. Line numbers deliberately omitted — grep the function names.
+   - Found by Codex rounds 1–2, all now fixed and pinned in `test/strict.test.mjs`:
+     top-level functions/symbols returned raw by `sanitizeArgs`; `RegExp` sources hide
+     URLs behind `\/`; the withheld marker interpolated a hostile `Symbol.toStringTag`
+     (now fixed text, `WITHHELD`); property *names* that are URLs; a throwing function
+     `name` getter escaping as an exception.
+
+`safe()` composition is moot until `safe()` exists. Record only: strict must not
+preclude a per-value override later.
+
+### 1.5.0 checklist
+
+- [x] **Witnessed red first — paste the raw failing output before touching `src/`.**
+      Every test asserts a **positive** half (the marker is present, or a diagnostic
+      sibling survived) as well as the absence; do not treat the existing suite as
+      preservation coverage — it has absence-only cases (`test/redaction.test.mjs:78`,
+      `:500-501`, `:577`, `:589`, `:635` among others). Exact-output tests for:
+      - every row of the table in decision 2, as a message string, as `{ url }` in args,
+        as a `URL` instance in args, inside an `Error` message and `stack`, and under
+        an identifier key (`{ user: … }`, `{ email: … }`);
+      - the IPv6 and `)` boundary cases, pinning current output;
+      - standard mode byte-identical to 1.4.0 on every fixture above (run the same
+        fixtures with `level: "standard"` and diff against 1.4.0 output captured once);
+      - `true` ≡ `"standard"`, `false` still returns raw args;
+      - preference `true` overrides configured `"standard"` **and** configured `false`,
+        across message, args, prefix, `step`, `inspect`, and the inspect fallback;
+      - preference read failure falls back to the configured value, including `false`;
+      - a child created before the preference flips observes the flip on its next call;
+      - two `Logger` instances at different levels in one process do not leak into each
+        other (interleaved calls);
+      - input objects are not mutated.
+- [x] `LoggerConfig.enableRedaction: boolean | "standard" | "strict"`;
+      `LoggerPreferences.strictRedaction?: boolean`. Note the read-back caveat in the
+      changelog.
+- [x] Options argument on `redactString` / `sanitizeArgs`, threaded through the full
+      chain in decision 5.
+- [x] `redactUrl` strict branch per decision 2: run standard first, then replace the
+      query run and the fragment run with their markers.
+- [x] Logger: resolve the effective level once per call and pass that one value to
+      every site in decision 5.
+- [x] `redactByKey` docstring at `src/redaction.ts:515-516` and `:562` — delete the
+      "safe to use as JSON.stringify replacer" sentences. Three sessions flagged it.
+- [x] Drop source maps from the tarball. `files` is `["dist", "SECURITY.md"]`
+      (`package.json:9-12`) with no `.map` entry to remove, so the mechanism is: set
+      `sourceMap` and `declarationMap` to `false` in `tsconfig.json:7-8`, and add
+      `"!dist/**/*.map"` to `files` so a stale local build cannot pack them either. Size
+      basis, unpacked: 26,795 of 106,786 bytes (≈25%); the 32,828 figure is the
+      *compressed* tarball and must not be compared against it.
+- [x] **New** packing test (none exists — `test/*.mjs` never inspects package
+      contents; CI only runs `npm pack --dry-run`): `npm pack --json` and assert no
+      `.map`, nothing under `.github/`, and that `dist/index.js` + `dist/index.d.ts` are
+      present.
+- [x] README: config table row, preference paste-in block, a strict-mode section with
+      the table from decision 2, the fallback-is-not-fail-closed note, and the digger
+      rationale in two sentences (local; the control belongs at the moment of sharing).
+- [x] CHANGELOG 1.5.0. Codex review with the claimed-closed list. Then the release
+      mechanics in `AGENTS.md`.
+- [ ] **Fleet rollout to 1.5 — hold lifted (option B). NOT complete (Codex r6, 2026-12-15):**
+      `raycast-brew` is locked at 1.4.0, `raycast-threads-client` at 1.0.0 and
+      `raycast-tesla-energy` at 1.2.2, the last two below the 1.3.0 security fix. Folded
+      into the 2.0 consumer rollout at the top of this file. Once 1.5.0 is on npm, bump the
+      seven below `^1.4` using the per-repo procedure in the rollout section above.
+      `digger` additionally declares the preference. Whether digger then deletes
+      `redactUrlForLog` is **digger's decision, not made here**: with the preference off
+      by default, deleting it re-exposes query strings at its 14 warn/error sites, which
+      is exactly what its own `AGENTS.md:149-157` argues is usually the right trade but
+      still a change in default behavior.
+- [x] Update `dep-gates.md` floor to `^1.5` when published.
+
 
 ## Shipped in 1.4.0 (2026-08-24)
 

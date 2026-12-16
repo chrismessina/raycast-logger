@@ -242,8 +242,8 @@ export class Logger {
   /**
    * Redact a developer-supplied formatting input when redaction is enabled.
    * Applies to values that are interpolated at runtime — the prefix, the
-   * step identifier, and the inspect label — which reach the console outside
-   * `processLogData`.
+   * caller context, the step identifier, and the inspect label — which reach
+   * the console outside `processLogData`.
    */
   private safeText(text: string, redaction: RedactionOptions | false): string {
     return redaction ? redactString(text, redaction) : text;
@@ -263,7 +263,11 @@ export class Logger {
     if (this.config.showContext) {
       const context = this.getCallerContext();
       if (context) {
-        parts.push(this.colorize(`[${context}]`, colors.dim));
+        // A file name is runtime input like the prefix: a generated script or
+        // an email-named file reaches the console here. Every runtime string
+        // this method adds goes through safeText; the timestamp is the only
+        // part it formats itself.
+        parts.push(this.colorize(`[${this.safeText(context, redaction)}]`, colors.dim));
       }
     }
 
@@ -291,11 +295,9 @@ export class Logger {
   /**
    * Process message and arguments for logging
    *
-   * Redaction is applied to the user-supplied message and args ONLY — never to the
-   * developer-authored formatting (prefix, timestamp, context). Those are constants set in code,
-   * not runtime data, and running them through redactString caused false positives (e.g. a long
-   * camelCase prefix like "[ProductHuntFrontpage]" matched the base64-token heuristic and became
-   * "[***]"). So we redact the raw message first, THEN format.
+   * The raw message is redacted first, THEN formatted. formatMessage redacts the
+   * runtime parts it adds itself (prefix, caller context) through safeText; the
+   * timestamp is the only part it generates.
    */
   private processLogData(
     message: string,
@@ -317,8 +319,8 @@ export class Logger {
    *
    * @example
    * ```typescript
-   * logger.log("User logged in", { userId: 123, email: "user@example.com" });
-   * // Output (if verbose enabled): User logged in { userId: 123, email: "u***@example.com" }
+   * logger.log("User logged in", { userId: 123, password: "hunter2" });
+   * // Output (if verbose enabled): User logged in { userId: 123, password: "***" }
    * ```
    */
   public log(message: string, ...args: unknown[]): void {

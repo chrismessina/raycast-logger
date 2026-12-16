@@ -446,3 +446,72 @@ test("strict: two loggers at different levels do not leak into each other", () =
     assert.match(n, /https:\/\/h\/p\?sid=x/, `standard round ${i}: ${n}`);
   }
 });
+
+// ---------------------------------------------------------------------------
+// Emails (2.0.0): strict-only, and inside http(s) URLs as well. URLs are held
+// behind placeholders while the string rules run, so the email rule has to be
+// applied to the URL text separately or a path email survives strict.
+// ---------------------------------------------------------------------------
+
+test("strict: masks an email in a URL path", () => {
+  assert.equal(
+    redactString("GET https://example.com/u/alice@example.com/books", STRICT),
+    "GET https://example.com/u/a***@example.com/books",
+  );
+});
+
+test("strict: masks an email in a URL query (by the query marker) and in mailto:", () => {
+  assert.equal(redactString("https://example.com/book?email=alice@example.com", STRICT), "https://example.com/book?***");
+  assert.equal(redactString("mailto:alice@example.com", STRICT), "mailto:a***@example.com");
+});
+
+test("standard: emails in URLs and text stay readable", () => {
+  const inputs = [
+    "https://example.com/book?email=alice@example.com",
+    "https://example.com/u/alice@example.com",
+    "https://mastodon.social/@chris",
+    "mailto:alice@example.com",
+  ];
+  for (const input of inputs) assert.equal(redactString(input), input);
+});
+
+test("strict: sanitizeArgs masks emails in free-text values, not only identifier keys", () => {
+  const out = sanitizeArgs([{ note: "from alice@example.com", email: "bob@example.com" }], STRICT)[0];
+  assert.deepEqual(out, { note: "from a***@example.com", email: "b***@example.com" });
+  const std = sanitizeArgs([{ note: "from alice@example.com", email: "bob@example.com" }])[0];
+  assert.deepEqual(std, { note: "from alice@example.com", email: "bob@example.com" });
+});
+
+test("strict: masks emails in property names, plain and inside a URL (Codex F2)", () => {
+  const input = { "https://h/u/alice@example.com": "ok", "bob@example.com": 1, plain: "x" };
+  assert.deepEqual(sanitizeArgs([input], STRICT)[0], {
+    "https://h/u/a***@example.com": "ok",
+    "b***@example.com": 1,
+    plain: "x",
+  });
+  // Standard: names are emitted as given.
+  assert.deepEqual(sanitizeArgs([input])[0], input);
+});
+
+test("strict: masks emails in Error custom property names (Codex F2)", () => {
+  const err = new Error("boom");
+  err["carol@example.com"] = "x";
+  const out = sanitizeArgs([err], STRICT)[0];
+  assert.ok(Object.keys(out).includes("c***@example.com"), JSON.stringify(Object.keys(out)));
+  assert.ok(!JSON.stringify(out).includes("carol@"));
+});
+
+test("strict: the caller-context filename is redacted like the prefix (Codex R2-F4)", async () => {
+  // `showContext` printed the caller's file name verbatim: the one runtime
+  // string formatMessage interpolated without safeText.
+  const vm = await import("node:vm");
+  const call = vm.runInThisContext("(l, m) => l.info(m)", { filename: "/x/alice@example.com.js" });
+  const make = (enableRedaction) =>
+    new Logger({ isVerboseEnabled: () => true, enableRedaction, colorize: false, showContext: true });
+  const s = joined(captureConsole("info", () => call(make("strict"), "hi")));
+  assert.match(s, /\[a\*\*\*@example\.com\.js:1\]/, s);
+  assert.doesNotMatch(s, /alice@/, s);
+  // Standard: emails stay readable, and the file:line shape survives.
+  const n = joined(captureConsole("info", () => call(make("standard"), "hi")));
+  assert.match(n, /\[alice@example\.com\.js:1\]/, n);
+});

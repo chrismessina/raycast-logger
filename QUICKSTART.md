@@ -10,7 +10,9 @@ In your Raycast extension:
 npm install @chrismessina/raycast-logger
 ```
 
-## Step 2: Add Verbose Logging Preference
+Requires Node 22 or later.
+
+## Step 2: Add the Debug Logging Preference
 
 In your extension's `package.json`, add the preference:
 
@@ -21,9 +23,9 @@ In your extension's `package.json`, add the preference:
       "name": "verboseLogging",
       "type": "checkbox",
       "required": false,
-      "title": "Verbose Logging",
-      "label": "Enable detailed logging",
-      "description": "Show detailed logs in the console for debugging",
+      "title": "Debug Logging",
+      "label": "Enable extra diagnostics in the console",
+      "description": "Show detailed logs in the console for debugging.",
       "default": false
     }
   ]
@@ -31,7 +33,7 @@ In your extension's `package.json`, add the preference:
 ```
 
 Optional: add a second checkbox named `strictRedaction` so users can also hide every
-URL query string and fragment in the lines written after they enable it (enable, then
+email address, URL query string and fragment in the lines written after they enable it (enable, then
 reproduce, then share only the new lines). The block to paste and the exact behavior
 are in the README under *Strict Redaction*.
 
@@ -54,7 +56,7 @@ logger.info("Extension initialized");
 
 ## That's it! 🎉
 
-Enable "Verbose Logging" in your extension preferences and check the console for colorized logs.
+Enable "Debug Logging" in your extension preferences and check the console for colorized logs.
 
 > **Emitted is not the same as visible.** Raycast disables console logging for
 > extensions installed from the Store, so all of these are visible during

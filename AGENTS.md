@@ -56,6 +56,16 @@ if you invoke `node --test` directly, build first or you are testing old code.
    `Publish Package` run: that is where npm is reached.
 3. A prerelease is still released by hand: bump, tag `vX.Y.Z-…`, and publish a GitHub
    release marked as a prerelease. `publish.yml` sends it to the `next` dist-tag.
+4. **Update House Style in the same session.** The `raycast-extensions` plugin tells every
+   extension how to adopt this package, and it goes stale the moment a release adds a
+   preference, an option, or a floor. After a non-prerelease publish, open
+   `/Users/messina/Developer/GitHub/chrismessina/raycast-extensions-skills/plugins/raycast-extensions/reference/house-style.md`
+   (the *Structured logging* rule and its subrules) and
+   `/Users/messina/Developer/GitHub/chrismessina/raycast-extensions-skills/plugins/raycast-extensions/reference/dep-gates.md`,
+   and bring every version number, manifest block, and audit command in line with what just
+   shipped. A new user preference needs a verbatim `package.json` block there, copied from
+   this README. If nothing in them changes, say so in the release notes rather than skipping
+   the check.
 
 The upload authenticates through npm trusted publishing: no stored token.
 `id-token: write` lets npm exchange GitHub's OIDC token for a short-lived credential.
@@ -92,7 +102,7 @@ Three term sets, each with a different scope:
 
 | Set | Scope | Contents |
 | --- | --- | --- |
-| `CREDENTIAL_KEYS` | exact whole-key match, after `normalizeKey` | includes overloaded words (`key`, `code`, `auth`) that are safe only as a complete key |
+| `CREDENTIAL_KEYS` | exact whole-key match, after `normalizeKey` | includes overloaded words (`key`, `auth`) that are safe only as a complete key |
 | `CREDENTIAL_ANYWHERE` | any segment of a compound key | unambiguous terms only (`token`, `secret`, `password`, `apikey`, `authorization`, …) |
 | `CREDENTIAL_HEAD_ONLY` | head noun position only | `pass`, `pwd`, `auth` |
 
@@ -108,9 +118,12 @@ Three term sets, each with a different scope:
 4. Any segment against `CREDENTIAL_ANYWHERE`. Covers `authorizationHeader`,
    whose head noun is a container rather than the secret.
 
-`key` and `code` appear **only** in `CREDENTIAL_KEYS`, so `cacheKey`,
-`sortKey`, `publicKey`, `statusCode`, and `error.code` stay readable while bare
-`key` and `code` still mask. `pass`/`pwd`/`auth` are head-only, so `DB_PASS`
+`key` appears **only** in `CREDENTIAL_KEYS`, so `cacheKey`, `sortKey`,
+`publicKey`, and `statusCode` stay readable while bare `key` still masks. Bare
+`code` is not a credential key: it is in `TWO_FACTOR_KEYS` with `otp`, `2fa` and
+the like, which mask a string only when it is 4–8 digits, so `error.code` values such as
+`ENOENT` stay readable while `{ code: "123456" }` masks; any number or bigint under
+those keys becomes `0` (`code: 404` → `0`). `pass`/`pwd`/`auth` are head-only, so `DB_PASS`
 masks while `passThrough` and `authFlow` do not. Masking those would destroy the
 exact diagnostics this package exists to preserve.
 
@@ -127,7 +140,8 @@ Traversal is bounded — `MAX_DEPTH` 12, `MAX_OBJECT_ENTRIES` 200,
 
 ### `src/logger.ts` — Logger class and singleton
 
-- `Logger` class plus a lazily-created `logger` singleton via `getInstance()`.
+- `Logger` class plus a `logger` singleton, created when the module loads
+  (`export const logger = Logger.getInstance()`).
 - Verbosity-gated: `log`, `debug`, `step`, `inspect`, timer completion.
 - Emitted regardless of the preference: `error`, `warn`, `info`.
 - `child(prefix)` composes prefixes for namespacing.
@@ -182,7 +196,7 @@ compatibility commitment to published extensions.
 ## Testing expectations
 
 `test/redaction.test.mjs`, `test/logger.test.mjs`, `test/strict.test.mjs`, and
-`test/package.test.mjs` (149 cases) import the compiled leaf modules. `redaction.test.mjs` imports `dist/redaction.js`
+`test/package.test.mjs` (170 cases) import the compiled leaf modules. `redaction.test.mjs` imports `dist/redaction.js`
 directly rather than the barrel, because `index.js` pulls in `logger.js`, which
 requires `@raycast/api` — a package with no loadable runtime outside Raycast.
 `logger.test.mjs` stubs that module via `Module._load`.
@@ -198,9 +212,12 @@ a probe that silently matched nothing looks identical to a passing test.
 
 ## Constraints
 
-- `@raycast/api ^1.0.0` is a **peer** dependency; consumers provide it. It has
+- `@raycast/api ^1.0.0 || ^2.0.0` is a **peer** dependency; consumers provide it. It has
   no loadable Node runtime outside Raycast, so anything importing it must be
   stubbed in tests.
+- `engines.node` is `>=22`, matching CI (22 and 24) and `@raycast/api` 2.x.
+  `@types/node` stays on the floor's major (`^22`), not latest, so the build
+  cannot compile against an API the oldest supported runtime lacks.
 - Output is CommonJS (`target: ES2020`), entry `dist/index.js`, types
   `dist/index.d.ts`.
 - The `files` allowlist in `package.json` is what keeps private material out of
@@ -214,7 +231,7 @@ npm run build && npm link
 
 # In the consuming extension
 npm link @chrismessina/raycast-logger
-ray dev                 # then enable "Verbose Logging" in preferences
+ray dev                 # then enable "Debug Logging" in preferences
 ```
 
 Unlink with `npm unlink @chrismessina/raycast-logger` in the extension and

@@ -7,6 +7,63 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Emails are masked only under strict redaction, and base64url ids are no longer partly masked.
+This is a major release because standard redaction now shows email addresses it used to
+mask, without any change on the consumer's side.
+
+### Changed
+
+- **Email masking is strict-only.** At the default `"standard"` level, email addresses
+  are no longer masked, in free text or under the `email`, `appleid`, `username`, and
+  `user` keys. Email-shaped text is not always personal data: a Mastodon handle is
+  `user@instance`. An extension that relied on the default to hide emails should
+  set `enableRedaction: "strict"` or ship the `strictRedaction` preference. Values
+  under those four keys now get every string rule except the base64/hex heuristic
+  (1.x applied only the email mask), so a username like `alexandermessina2024` stays
+  readable as before.
+- **Strict redaction masks emails everywhere,** including inside http(s) URLs. A URL is
+  held aside while the string rules run, so an email in its path
+  (`https://h/u/alice@example.com`) used to survive strict; it is now
+  `https://h/u/a***@example.com`. Emails in property names are masked too. A local part
+  that looks like an encoded secret is still masked whole at every level
+  (`***@example.com`), as in 1.5.0 free text. The README's `strictRedaction` preference label now
+  names email addresses.
+- **Base64url ids are judged as one token.** `_` and `-` used to end a candidate run,
+  so a 21-character nanoid with a separator at either end left a 20-character run and
+  was masked (`_aB3…mN` → `_***`). A token of only letters, digits, `_` and `-`, with at
+  least one separator, is still eligible exactly when 1.5.0 would have masked part of
+  it, so nothing 1.5.0 left readable is masked now. An eligible token is masked whole
+  (`ghp_…` → `***`, not `ghp_***`). One exemption: a token that is the entire string,
+  unchanged by every other rule, with a length of 4n+1 (never a valid unpadded base64url
+  length) stays readable. That lets a 21-character nanoid logged as a value on its own
+  (`{ id: "_aB3…mN" }`) through, and it also lets through a whole-string 4n+1-length
+  base64url secret that 1.5.0 partly masked. The same nanoid inside a sentence is now
+  masked whole (`row _aB3…mN` → `row ***`; 1.5.0 printed `row _***`). Tokens that
+  contain `+`, `/` or `=` are judged exactly as in 1.5.0.
+- **Node 22 is the minimum** (`engines.node: ">=22"`), matching CI and `@raycast/api`
+  2.x. `@types/node` moves from `^20` to `^22`.
+- The `verboseLogging` preference block in the README and QUICKSTART now uses the title
+  "Debug Logging" and the label "Enable extra diagnostics in the console". The
+  preference name is unchanged, so existing extensions keep working; update the copy
+  when you next touch the manifest.
+- The README now says that a bare `key` field masks whatever its value; name a
+  React row key or map key `rowKey` or `cacheKey`.
+
+### Security
+
+- **Credentials under identifier keys were not redacted.** Values under `email`,
+  `appleid`, `username`, and `user` went through the email mask only and skipped every
+  other string rule, so `{ user: "token=abc" }` logged `token=abc`. Those keys now get
+  the same string redaction as any other value.
+- **A base64url secret split by `-` or `_` was only partly masked.** Each separator
+  ended the candidate run, so a 43-character key logged as
+  `aB3cD4eF5gH6iJ7kL8mN9o-***`, with 23 characters visible. The whole token is now
+  masked.
+- **The `showContext` file name was not redacted.** Every other runtime string the
+  logger adds to a line (prefix, step identifier, `inspect()` label) went through
+  redaction; the caller's file name was printed verbatim. It now gets the same
+  redaction as the prefix.
+
 ## [1.5.0] - 2026-09-06
 
 Opt-in strict redaction, and the tarball stops shipping useless source maps.

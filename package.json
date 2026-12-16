@@ -39,7 +39,7 @@
   },
   "devDependencies": {
     "@raycast/api": "^2.0.5",
-    "@types/node": "^20.0.0",
+    "@types/node": "^22.20.7",
     "typescript": "^5.9.3"
   },
   "repository": {
@@ -49,5 +49,8 @@
   "bugs": {
     "url": "https://github.com/chrismessina/raycast-logger/issues"
   },
-  "homepage": "https://github.com/chrismessina/raycast-logger#readme"
+  "homepage": "https://github.com/chrismessina/raycast-logger#readme",
+  "engines": {
+    "node": ">=22"
+  }
 }

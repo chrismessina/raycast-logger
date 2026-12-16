@@ -25,20 +25,22 @@ const CREDENTIAL_KEYS = new Set([
 ]);
 
 const TWO_FACTOR_KEYS = new Set(["code", "otp", "2fa", "twofactor", "verificationcode", "onetimecode"]);
-const IDENTIFIER_KEYS = new Set(["email", "appleid", "username", "user"]);
 
 /**
  * Redaction level.
  *
  * - `"standard"` — the default: credential keys, labeled secrets, bearer
- *   tokens, encoded secrets, emails, and credentials in URL userinfo and
- *   credential-named query parameters.
+ *   tokens, encoded secrets, and credentials in URL userinfo and
+ *   credential-named query parameters. Emails are NOT masked: email-shaped
+ *   text is not always PII (a Mastodon handle is `user@instance`).
  * - `"strict"` — everything standard does, plus every URL query string and
- *   fragment is replaced by a marker (`?***`, `#***`). This is a superset:
- *   standard runs first, then the strict pass replaces what remains. It exists
- *   for the case key-based rules cannot see — a sensitive value under an
- *   unremarkable parameter name (`?sid=`, `?u=`) — and is opt-in because it
- *   removes the query that is frequently the thing being diagnosed.
+ *   fragment is replaced by a marker (`?***`, `#***`), and every email address
+ *   is partially masked (`u***@example.com`), in free text, inside URLs,
+ *   under any key, and in property names. This is a superset: standard runs first, then the strict
+ *   passes replace what remains. The query marker exists for the case key-based
+ *   rules cannot see — a sensitive value under an unremarkable parameter name
+ *   (`?sid=`, `?u=`) — and is opt-in because it removes the query that is
+ *   frequently the thing being diagnosed.
  */
 export type RedactionLevel = "standard" | "strict";
 
@@ -46,6 +48,14 @@ export interface RedactionOptions {
   /** @default "standard" */
   level?: RedactionLevel;
 }
+
+/**
+ * Keys whose string values are identifiers. Their values skip ONLY the
+ * encoded-secret heuristic (a 20-char username with a digit is not a token);
+ * every other string rule still applies, and under strict the email is masked
+ * first so no other pass can split it.
+ */
+const IDENTIFIER_KEYS = new Set(["email", "appleid", "username", "user"]);
 
 const URL_PATTERN = /https?:\/\/[^\s"'<>\])}]+/gi;
 
@@ -441,7 +451,7 @@ function looksLikePath(candidate: string): boolean {
   );
 }
 
-function redactLikelyEncodedSecrets(input: string): string {
+function redactLikelyEncodedSecrets(input: string, original: string): string {
   // A pure digit run is usually an identifier, not hex. Requiring both a digit
   // and an A-F character keeps hashes covered without destroying long IDs.
   let output = input.replace(
@@ -470,15 +480,65 @@ function redactLikelyEncodedSecrets(input: string): string {
   // So discriminate on PATH SHAPE rather than on the mere presence of a slash.
   // Dropping `/` from the signal test alone would not work either — `/api/v1/…`
   // still carries the digit in `v1`.
-  output = output.replace(
+  //
+  // `_` and `-` (the base64url alphabet) used to act as boundaries, so a
+  // 21-char nanoid with a separator at either end left a 20-char run — a valid
+  // four-group length — and was masked: `_aB3…mN` became `_***`. A token made
+  // only of base64url characters and containing `_` or `-` is now judged whole
+  // (see `isLikelyBase64UrlSecret`). Every other token — no separator, or one
+  // that also holds `+`, `/` or `=` (padded base64 beside a `_`, a
+  // `proj-app/docker-compose` path) — gets exactly the per-run judgment above,
+  // so its output is unchanged from 1.5.0. The token class admits `=` anywhere
+  // for that reason: `prefix_<b64>==_suffix` must reach the per-run rule.
+  //
+  // A token touching `*` is a remainder: an earlier pass (hex, 2FA, a labeled
+  // secret) already masked part of the original token. Such a token gets the
+  // 1.5.0 judgment, so `<hex>_<b64>` still prints as `***_***`.
+  //
+  // The nanoid exemption is decided against the caller's ORIGINAL input, never
+  // the working text: it applies only when the token is the entire string and
+  // no earlier pass changed a character. Inside the working text a token's
+  // length says nothing about the original, because earlier passes (a URL
+  // placeholder, a mask) can cut a longer secret down to a 4n+1 remainder:
+  // `<20 chars>-https://h/p` left `<20 chars>-` beside the placeholder.
+  const wholeInputIsToken = output === original;
+  return output.replace(
+    /(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/=_-]{20,}(?![A-Za-z0-9+/=_-])/g,
+    (token: string, offset: number, whole: string) => {
+      const touchesMask = whole[offset - 1] === "*" || whole[offset + token.length] === "*";
+      if (touchesMask || !/[_-]/.test(token) || !/^[A-Za-z0-9_-]+$/.test(token)) return redactBase64Runs(token);
+      if (wholeInputIsToken && token === whole && isNanoidLength(token)) return token;
+      return redactBase64Runs(token) !== token ? "***" : token;
+    },
+  );
+}
+
+function redactBase64Runs(text: string): string {
+  return text.replace(
     /(?<![A-Za-z0-9+/=])(?:[A-Za-z0-9+/]{4}){5,}(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?(?![A-Za-z0-9+/=])/g,
     (candidate) =>
       !looksLikePath(candidate) && /[A-Za-z]/.test(candidate) && /[0-9+/=]/.test(candidate)
         ? "***"
         : candidate,
   );
+}
 
-  return output;
+/**
+ * A token of base64url characters that contains `_` or `-` is judged whole.
+ *
+ * Eligibility is exactly 1.5.0's: the token is masked only if the per-run rule
+ * would mask some part of it. That keeps every identifier 1.5.0 left readable
+ * readable (UUIDs, slugs, `myComponentVersion2024_debug`). An eligible token
+ * is masked WHOLE, not just the run: 1.5.0 printed a 43-character key as
+ * `aB3…9o-***`, 23 characters visible.
+ *
+ * One exemption: unpadded base64url is never one character past a
+ * four-character group, so a length of 4n+1 is not an encoding, and 21, the
+ * nanoid default, is exactly that. It applies only when the token is the
+ * caller's entire, unmodified string (see `redactLikelyEncodedSecrets`).
+ */
+function isNanoidLength(token: string): boolean {
+  return token.length % 4 === 1;
 }
 
 /**
@@ -502,6 +562,10 @@ function maskEmail(text: string): string {
  * @returns Sanitized string with sensitive data redacted
  */
 export function redactString(input: string, options?: RedactionOptions): string {
+  return redactStringWith(input, options, true);
+}
+
+function redactStringWith(input: string, options: RedactionOptions | undefined, encoded: boolean): string {
   // Preserve URLs by replacing them with placeholders after scrubbing URL
   // credentials. This keeps benign paths out of the encoded-secret heuristics.
   const strict = isStrict(options);
@@ -509,7 +573,11 @@ export function redactString(input: string, options?: RedactionOptions): string 
   let placeholderPrefix = "\uE000RAYCAST_LOGGER_URL_";
   while (input.includes(placeholderPrefix)) placeholderPrefix += "_";
   let s = input.replace(URL_PATTERN, (match) => {
-    urlPlaceholders.push(redactUrl(match, strict));
+    // The email rule below never sees placeholder text, so under strict it is
+    // applied to the URL here: `https://h/u/alice@example.com` keeps its path
+    // under the query marker, and the email in it would otherwise survive.
+    const url = redactUrl(match, strict);
+    urlPlaceholders.push(strict ? maskEmail(url) : url);
     return `${placeholderPrefix}${urlPlaceholders.length - 1}\uE001`;
   });
 
@@ -541,9 +609,9 @@ export function redactString(input: string, options?: RedactionOptions): string 
     (_m, p1: string) => `${p1}******`,
   );
   // Mask likely encoded secrets while preserving ordinary words and IDs.
-  s = redactLikelyEncodedSecrets(s);
-  // Mask emails
-  s = maskEmail(s);
+  if (encoded) s = redactLikelyEncodedSecrets(s, input);
+  // Emails are strict-only: email-shaped text is not always PII.
+  if (strict) s = maskEmail(s);
 
   // Restore only placeholders created in this invocation. A caller-provided
   // string that resembles an old placeholder must remain byte-identical.
@@ -590,12 +658,8 @@ export function redactByKey(key: string, value: unknown, options?: RedactionOpti
     if (TWO_FACTOR_KEYS.has(k)) {
       return /^\d{4,8}$/.test(value.trim()) ? "******" : redactString(value, options);
     }
-    // Partial masking for identifiers. This branch deliberately skips the
-    // generic string rules, so under strict the URL pass has to be applied
-    // here explicitly or `{ user: "https://…?sid=x" }` never sees it.
     if (IDENTIFIER_KEYS.has(k)) {
-      const masked = maskEmail(value);
-      return isStrict(options) ? redactUrlsStrictly(masked) : masked;
+      return redactStringWith(isStrict(options) ? maskEmail(value) : value, options, false);
     }
     // Apply string redaction for other values
     return redactString(value, options);
@@ -629,11 +693,11 @@ const MAX_ARRAY_ENTRIES = 500;
 /**
  * The property name to EMIT. Classification always uses the original name;
  * under strict, a name that is itself a URL has its query and fragment masked
- * (`{ "https://h/p?sid=x": … }`). Two names differing only in query collapse
+ * (`{ "https://h/p?sid=x": … }`), and any email in a name is masked. Two names differing only in query collapse
  * to one; the later one wins, which is the accepted strict trade.
  */
 function emittedKey(property: string, options?: RedactionOptions): string {
-  return isStrict(options) ? redactUrlsStrictly(property) : property;
+  return isStrict(options) ? maskEmail(redactUrlsStrictly(property)) : property;
 }
 
 function defineEntry(record: Record<string, unknown>, property: string, value: unknown): void {
