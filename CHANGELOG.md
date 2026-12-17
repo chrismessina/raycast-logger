@@ -49,6 +49,14 @@ mask, without any change on the consumer's side.
 - The README now says that a bare `key` field masks whatever its value; name a
   React row key or map key `rowKey` or `cacheKey`.
 
+### Fixed
+
+- **`showContext` named the wrong frame for `inspect()`.** The caller was found by
+  skipping a fixed number of stack frames, which was right only for methods that
+  go through the same call chain as `log()`; `inspect()` reported its caller's
+  caller. The logger now cuts the trace at the method the caller invoked. A caller
+  whose path contains `logger.` (`my-logger.ts`) is no longer skipped.
+
 ### Security
 
 - **Credentials under identifier keys were not redacted.** Values under `email`,
@@ -61,8 +69,14 @@ mask, without any change on the consumer's side.
   masked.
 - **The `showContext` file name was not redacted.** Every other runtime string the
   logger adds to a line (prefix, step identifier, `inspect()` label) went through
-  redaction; the caller's file name was printed verbatim. It now gets the same
-  redaction as the prefix.
+  redaction; the caller's file name was printed verbatim. It now gets every
+  string rule except the encoded-secret heuristic, so `ProductHuntFrontpage2024.tsx`
+  stays readable.
+- **Under strict, an email after a 2FA label exposed a character of its local part.**
+  The 2FA rule masked the leading digits first, so `code 123456secret@example.com`
+  printed `code ******s***@example.com`. Digits that start an email address are no
+  longer treated as a 2FA code: strict prints `code 1***@example.com`, and standard
+  leaves the address readable like any other.
 
 ## [1.5.0] - 2026-09-06
 

@@ -52,8 +52,7 @@ export interface RedactionOptions {
 /**
  * Keys whose string values are identifiers. Their values skip ONLY the
  * encoded-secret heuristic (a 20-char username with a digit is not a token);
- * every other string rule still applies, and under strict the email is masked
- * first so no other pass can split it.
+ * every other string rule still applies.
  */
 const IDENTIFIER_KEYS = new Set(["email", "appleid", "username", "user"]);
 
@@ -428,7 +427,7 @@ function redactUrl(input: string, strict = false): string {
   return `${base}${hasQuery ? "?***" : ""}${hash === -1 ? "" : "#***"}`;
 }
 
-/** The strict URL pass alone, for values that otherwise skip string redaction. */
+/** The strict URL pass alone, for property names. */
 function redactUrlsStrictly(input: string): string {
   return input.replace(URL_PATTERN, (match) => redactUrl(match, true));
 }
@@ -481,36 +480,40 @@ function redactLikelyEncodedSecrets(input: string, original: string): string {
   // Dropping `/` from the signal test alone would not work either — `/api/v1/…`
   // still carries the digit in `v1`.
   //
-  // `_` and `-` (the base64url alphabet) used to act as boundaries, so a
-  // 21-char nanoid with a separator at either end left a 20-char run — a valid
-  // four-group length — and was masked: `_aB3…mN` became `_***`. A token made
-  // only of base64url characters and containing `_` or `-` is now judged whole
-  // (see `isLikelyBase64UrlSecret`). Every other token — no separator, or one
-  // that also holds `+`, `/` or `=` (padded base64 beside a `_`, a
-  // `proj-app/docker-compose` path) — gets exactly the per-run judgment above,
-  // so its output is unchanged from 1.5.0. The token class admits `=` anywhere
-  // for that reason: `prefix_<b64>==_suffix` must reach the per-run rule.
-  //
-  // A token touching `*` is a remainder: an earlier pass (hex, 2FA, a labeled
-  // secret) already masked part of the original token. Such a token gets the
-  // 1.5.0 judgment, so `<hex>_<b64>` still prints as `***_***`.
-  //
-  // The nanoid exemption is decided against the caller's ORIGINAL input, never
-  // the working text: it applies only when the token is the entire string and
-  // no earlier pass changed a character. Inside the working text a token's
-  // length says nothing about the original, because earlier passes (a URL
-  // placeholder, a mask) can cut a longer secret down to a 4n+1 remainder:
-  // `<20 chars>-https://h/p` left `<20 chars>-` beside the placeholder.
+  // Tokens that may contain the base64url separators `_` and `-` are judged by
+  // `redactEncodedToken`. The token class admits `=` anywhere so that
+  // `prefix_<b64>==_suffix` reaches the per-run rule.
   const wholeInputIsToken = output === original;
   return output.replace(
     /(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/=_-]{20,}(?![A-Za-z0-9+/=_-])/g,
-    (token: string, offset: number, whole: string) => {
-      const touchesMask = whole[offset - 1] === "*" || whole[offset + token.length] === "*";
-      if (touchesMask || !/[_-]/.test(token) || !/^[A-Za-z0-9_-]+$/.test(token)) return redactBase64Runs(token);
-      if (wholeInputIsToken && token === whole && isNanoidLength(token)) return token;
-      return redactBase64Runs(token) !== token ? "***" : token;
-    },
+    (token: string, offset: number, whole: string) => redactEncodedToken(token, offset, whole, wholeInputIsToken),
   );
+}
+
+/**
+ * Judge one separator-bounded token.
+ *
+ * A token made only of base64url characters and containing `_` or `-` is
+ * judged WHOLE: it is masked entirely if the per-run rule would mask any part
+ * of it, so a separator cannot leave part of a key readable. Every other token
+ * (no separator, or one that also holds `+`, `/` or `=`, such as padded base64
+ * beside a `_` or a `proj-app/docker-compose` path) gets the per-run rule. So
+ * does a token touching `*`: it is the remainder of a value an earlier pass
+ * (hex, 2FA, a labeled secret) already masked, so `<hex>_<b64>` prints as
+ * `***_***`.
+ *
+ * One exemption: a nanoid-length token stays readable, but only when it is
+ * the caller's entire, unmodified string. Inside the working text its length
+ * proves nothing, because an earlier pass (a URL placeholder, a mask) can cut
+ * a longer secret down to a 4n+1 remainder: `<20 chars>-https://h/p` left
+ * `<20 chars>-` beside the placeholder.
+ */
+function redactEncodedToken(token: string, offset: number, whole: string, wholeInputIsToken: boolean): string {
+  const touchesMask = whole[offset - 1] === "*" || whole[offset + token.length] === "*";
+  const isBase64UrlWithSeparator = /[_-]/.test(token) && /^[A-Za-z0-9_-]+$/.test(token);
+  if (touchesMask || !isBase64UrlWithSeparator) return redactBase64Runs(token);
+  if (wholeInputIsToken && token === whole && isNanoidLength(token)) return token;
+  return redactBase64Runs(token) !== token ? "***" : token;
 }
 
 function redactBase64Runs(text: string): string {
@@ -524,18 +527,8 @@ function redactBase64Runs(text: string): string {
 }
 
 /**
- * A token of base64url characters that contains `_` or `-` is judged whole.
- *
- * Eligibility is exactly 1.5.0's: the token is masked only if the per-run rule
- * would mask some part of it. That keeps every identifier 1.5.0 left readable
- * readable (UUIDs, slugs, `myComponentVersion2024_debug`). An eligible token
- * is masked WHOLE, not just the run: 1.5.0 printed a 43-character key as
- * `aB3…9o-***`, 23 characters visible.
- *
- * One exemption: unpadded base64url is never one character past a
- * four-character group, so a length of 4n+1 is not an encoding, and 21, the
- * nanoid default, is exactly that. It applies only when the token is the
- * caller's entire, unmodified string (see `redactLikelyEncodedSecrets`).
+ * Unpadded base64url is never one character past a four-character group, so a
+ * length of 4n+1 is not an encoding. 21, the nanoid default, is one.
  */
 function isNanoidLength(token: string): boolean {
   return token.length % 4 === 1;
@@ -548,6 +541,7 @@ function isNanoidLength(token: string): boolean {
  * @example "user@example.com" → "u***@example.com"
  */
 function maskEmail(text: string): string {
+  if (!text.includes("@")) return text;
   // Use a proper email regex that won't greedily match URL schemes/paths
   // The (?<![A-Za-z0-9._%+-]) negative lookbehind ensures we start at the beginning of the email
   return text.replace(
@@ -562,10 +556,19 @@ function maskEmail(text: string): string {
  * @returns Sanitized string with sensitive data redacted
  */
 export function redactString(input: string, options?: RedactionOptions): string {
+  return redactStringWith(input, options, false);
+}
+
+/**
+ * `redactString` without the encoded-secret heuristic, for text known to be a
+ * name rather than a value: identifier-key values and the caller's file name.
+ * Internal; not exported from the package.
+ */
+export function redactName(input: string, options?: RedactionOptions): string {
   return redactStringWith(input, options, true);
 }
 
-function redactStringWith(input: string, options: RedactionOptions | undefined, encoded: boolean): string {
+function redactStringWith(input: string, options: RedactionOptions | undefined, skipEncodedSecrets: boolean): string {
   // Preserve URLs by replacing them with placeholders after scrubbing URL
   // credentials. This keeps benign paths out of the encoded-secret heuristics.
   const strict = isStrict(options);
@@ -573,7 +576,7 @@ function redactStringWith(input: string, options: RedactionOptions | undefined, 
   let placeholderPrefix = "\uE000RAYCAST_LOGGER_URL_";
   while (input.includes(placeholderPrefix)) placeholderPrefix += "_";
   let s = input.replace(URL_PATTERN, (match) => {
-    // The email rule below never sees placeholder text, so under strict it is
+    // The email pass below never sees placeholder text, so under strict it is
     // applied to the URL here: `https://h/u/alice@example.com` keeps its path
     // under the query marker, and the email in it would otherwise survive.
     const url = redactUrl(match, strict);
@@ -604,12 +607,14 @@ function redactStringWith(input: string, options: RedactionOptions | undefined, 
   // `\b` on BOTH sides of the label: without a left boundary, "decode",
   // "barcode" and "encoded" all matched their trailing "code" and masked an
   // unrelated number — e.g. "decode 12345678 bytes" became "decode ****** bytes".
+  // Digits that start an email address are not a code: masking them split the
+  // local part, and strict then printed `code ******s***@example.com`.
   s = s.replace(
-    /(\b(?:code|2fa|two[-_\s]?factor|otp)\b(?:\s+\w+){0,3}\s*[:=\s]\s*)(\d{4,8})(?!\d)/gi,
+    /(\b(?:code|2fa|two[-_\s]?factor|otp)\b(?:\s+\w+){0,3}\s*[:=\s]\s*)(\d{4,8})(?!\d)(?![A-Za-z0-9._%+-]*@[A-Za-z0-9.-]+\.[A-Za-z]{2,})/gi,
     (_m, p1: string) => `${p1}******`,
   );
   // Mask likely encoded secrets while preserving ordinary words and IDs.
-  if (encoded) s = redactLikelyEncodedSecrets(s, input);
+  if (!skipEncodedSecrets) s = redactLikelyEncodedSecrets(s, input);
   // Emails are strict-only: email-shaped text is not always PII.
   if (strict) s = maskEmail(s);
 
@@ -659,7 +664,7 @@ export function redactByKey(key: string, value: unknown, options?: RedactionOpti
       return /^\d{4,8}$/.test(value.trim()) ? "******" : redactString(value, options);
     }
     if (IDENTIFIER_KEYS.has(k)) {
-      return redactStringWith(isStrict(options) ? maskEmail(value) : value, options, false);
+      return redactName(value, options);
     }
     // Apply string redaction for other values
     return redactString(value, options);
@@ -682,6 +687,16 @@ const MAX_OBJECT_ENTRIES = 200;
 const MAX_ARRAY_ENTRIES = 500;
 
 /**
+ * The property name to EMIT. Classification always uses the original name;
+ * under strict, a name that is itself a URL has its query and fragment masked
+ * (`{ "https://h/p?sid=x": … }`). Two names differing only in query collapse
+ * to one; the later one wins, which is the accepted strict trade.
+ */
+function emittedKey(property: string, options?: RedactionOptions): string {
+  return isStrict(options) ? maskEmail(redactUrlsStrictly(property)) : property;
+}
+
+/**
  * Attach a walked value as a true OWN property.
  *
  * Plain assignment cannot be used: `record["__proto__"] = value` invokes the
@@ -690,16 +705,6 @@ const MAX_ARRAY_ENTRIES = 500;
  * silently mutated the prototype of the object handed back to the console.
  * `defineProperty` always creates an own data property, whatever the name.
  */
-/**
- * The property name to EMIT. Classification always uses the original name;
- * under strict, a name that is itself a URL has its query and fragment masked
- * (`{ "https://h/p?sid=x": … }`), and any email in a name is masked. Two names differing only in query collapse
- * to one; the later one wins, which is the accepted strict trade.
- */
-function emittedKey(property: string, options?: RedactionOptions): string {
-  return isStrict(options) ? maskEmail(redactUrlsStrictly(property)) : property;
-}
-
 function defineEntry(record: Record<string, unknown>, property: string, value: unknown): void {
   Object.defineProperty(record, property, {
     value,

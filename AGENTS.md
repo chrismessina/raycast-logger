@@ -83,8 +83,8 @@ Three modules, all under `src/`.
 
 Public: `redactString(input, options?)` and `sanitizeArgs(args, options?)`, plus
 `redactByKey` / `redactValueByKey` used internally. `options.level` is
-`"standard"` (default) or `"strict"`; strict additionally masks every URL query
-and fragment. **The level is threaded as an argument through the whole chain
+`"standard"` (default) or `"strict"`; strict additionally masks email addresses
+and every URL query and fragment. **The level is threaded as an argument through the whole chain
 and never stored in module state** — two loggers at different levels must not
 interfere. The Logger resolves the effective level once per call
 (`effectiveRedaction()`: the `strictRedaction` user preference wins, even over a
@@ -150,7 +150,11 @@ Traversal is bounded — `MAX_DEPTH` 12, `MAX_OBJECT_ENTRIES` 200,
 
 **Every caller-supplied string that reaches the console must be redacted**, not
 only the message. The `prefix`, the `step()` identifier, and the `inspect()`
-label bypass `processLogData` and go through `safeText()` instead. An
+label bypass `processLogData` and go through `safeText()` instead. The
+`showContext` file name goes through `redactName()`, which skips the
+encoded-secret rule because a file name is a name, not a value. Property names
+are the exception: they are printed as given at standard, because the key only
+decides how its value is masked; strict masks URL queries and emails in them. An
 interpolated prefix (`[Account ${email}]`) printing verbatim beside a masked
 message is a real leak that shipped once.
 
@@ -196,7 +200,7 @@ compatibility commitment to published extensions.
 ## Testing expectations
 
 `test/redaction.test.mjs`, `test/logger.test.mjs`, `test/strict.test.mjs`, and
-`test/package.test.mjs` (170 cases) import the compiled leaf modules. `redaction.test.mjs` imports `dist/redaction.js`
+`test/package.test.mjs` (168 cases) import the compiled leaf modules. `redaction.test.mjs` imports `dist/redaction.js`
 directly rather than the barrel, because `index.js` pulls in `logger.js`, which
 requires `@raycast/api` — a package with no loadable runtime outside Raycast.
 `logger.test.mjs` stubs that module via `Module._load`.

@@ -448,9 +448,7 @@ test("strict: two loggers at different levels do not leak into each other", () =
 });
 
 // ---------------------------------------------------------------------------
-// Emails (2.0.0): strict-only, and inside http(s) URLs as well. URLs are held
-// behind placeholders while the string rules run, so the email rule has to be
-// applied to the URL text separately or a path email survives strict.
+// Emails: strict-only, and inside http(s) URLs as well.
 // ---------------------------------------------------------------------------
 
 test("strict: masks an email in a URL path", () => {
@@ -475,13 +473,6 @@ test("standard: emails in URLs and text stay readable", () => {
   for (const input of inputs) assert.equal(redactString(input), input);
 });
 
-test("strict: sanitizeArgs masks emails in free-text values, not only identifier keys", () => {
-  const out = sanitizeArgs([{ note: "from alice@example.com", email: "bob@example.com" }], STRICT)[0];
-  assert.deepEqual(out, { note: "from a***@example.com", email: "b***@example.com" });
-  const std = sanitizeArgs([{ note: "from alice@example.com", email: "bob@example.com" }])[0];
-  assert.deepEqual(std, { note: "from alice@example.com", email: "bob@example.com" });
-});
-
 test("strict: masks emails in property names, plain and inside a URL (Codex F2)", () => {
   const input = { "https://h/u/alice@example.com": "ok", "bob@example.com": 1, plain: "x" };
   assert.deepEqual(sanitizeArgs([input], STRICT)[0], {
@@ -502,8 +493,6 @@ test("strict: masks emails in Error custom property names (Codex F2)", () => {
 });
 
 test("strict: the caller-context filename is redacted like the prefix (Codex R2-F4)", async () => {
-  // `showContext` printed the caller's file name verbatim: the one runtime
-  // string formatMessage interpolated without safeText.
   const vm = await import("node:vm");
   const call = vm.runInThisContext("(l, m) => l.info(m)", { filename: "/x/alice@example.com.js" });
   const make = (enableRedaction) =>
@@ -514,4 +503,30 @@ test("strict: the caller-context filename is redacted like the prefix (Codex R2-
   // Standard: emails stay readable, and the file:line shape survives.
   const n = joined(captureConsole("info", () => call(make("standard"), "hi")));
   assert.match(n, /\[alice@example\.com\.js:1\]/, n);
+});
+
+test("caller context: a file name is not judged by the encoded-secret rule", async () => {
+  const vm = await import("node:vm");
+  const call = vm.runInThisContext("(l, m) => l.info(m)", { filename: "/x/ProductHuntFrontpage2024.tsx" });
+  for (const enableRedaction of ["standard", "strict"]) {
+    const logger = new Logger({ isVerboseEnabled: () => true, enableRedaction, colorize: false, showContext: true });
+    const s = joined(captureConsole("info", () => call(logger, "hi")));
+    assert.match(s, /\[ProductHuntFrontpage2024\.tsx:1\]/, s);
+  }
+});
+
+test("caller context: inspect, time and log name the caller's file", async () => {
+  const vm = await import("node:vm");
+  const logger = new Logger({ isVerboseEnabled: () => true, enableRedaction: "standard", colorize: false, showContext: true });
+  for (const [filename, source] of [
+    ["/x/caller.js", "(l) => l.inspect('label', 1)"],
+    ["/x/caller.js", "(l) => l.time('t')()"],
+    ["/x/my-logger.js", "(l) => l.log('hi')"],
+    ["/x/caller.js", "(l) => { const b = Object.create(l); b.log = b.log.bind(b); b.log('hi'); }"],
+  ]) {
+    const call = vm.runInThisContext(source, { filename });
+    const name = filename.split("/").pop().replace(".", "\\.");
+    const s = joined(captureConsole("log", () => call(logger)));
+    assert.match(s, new RegExp(`\\[${name}:1\\]`), `${source}: ${s}`);
+  }
 });

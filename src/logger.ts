@@ -1,5 +1,15 @@
 import { getPreferenceValues } from "@raycast/api";
-import { redactString, sanitizeArgs, WITHHELD, type RedactionLevel, type RedactionOptions } from "./redaction";
+import {
+  redactName,
+  redactString,
+  sanitizeArgs,
+  WITHHELD,
+  type RedactionLevel,
+  type RedactionOptions,
+} from "./redaction";
+
+/** A public Logger method, or `time()`'s returned function: where a caller enters the logger. */
+type EntryPoint = (...args: never[]) => unknown;
 
 /**
  * ANSI color codes for terminal output (zero dependencies)
@@ -23,8 +33,9 @@ const colors = {
 export interface LoggerPreferences {
   verboseLogging?: boolean;
   /**
-   * User-controlled strict redaction (1.5.0). When true, every URL query string
-   * and fragment is masked in addition to the standard rules. Read per call,
+   * User-controlled strict redaction (1.5.0). When true, email addresses and
+   * every URL query string and fragment are masked in addition to the standard
+   * rules. Read per call,
    * so it affects only lines written after it is enabled — the user turns it
    * on, reproduces, then shares the new lines. Overrides the extension's configured
    * `enableRedaction`, including `false`. Off by default; declare it as a
@@ -52,7 +63,8 @@ export interface LoggerConfig {
    * Automatic redaction of sensitive data.
    *
    * - `true` / `"standard"` — the default rules.
-   * - `"strict"` — standard plus every URL query string and fragment masked.
+   * - `"strict"` — standard plus email addresses and every URL query string and
+   *   fragment masked.
    * - `false` — off.
    *
    * The `strictRedaction` user preference, when true, raises the effective
@@ -182,17 +194,18 @@ export class Logger {
   /**
    * Extract calling context from stack trace (file:line)
    * Useful for LLMs to understand where logs originate.
+   * @param entry The public method the caller invoked. The trace starts at
+   *   its caller, however deep the logger's own call chain is.
    */
-  private getCallerContext(): string | null {
-    const stack = new Error().stack;
-    if (!stack) return null;
+  private getCallerContext(entry: EntryPoint): string | null {
+    const holder: { stack?: string } = {};
+    Error.captureStackTrace(holder, entry);
+    if (!holder.stack) return null;
 
-    const lines = stack.split("\n");
-    // Skip: Error, getCallerContext, formatMessage, processLogData, log/error/etc, and find caller
-    for (let i = 5; i < lines.length; i++) {
+    const lines = holder.stack.split("\n");
+    for (let i = 1; i < lines.length; i++) {
       const line = lines[i];
-      // Skip internal logger calls and node_modules
-      if (line.includes("logger.") || line.includes("node_modules")) continue;
+      if (line.includes("node_modules")) continue;
 
       // Extract file:line from stack frame
       // Matches patterns like "at foo (/path/file.ts:10:5)" or "at /path/file.ts:10:5"
@@ -239,12 +252,7 @@ export class Logger {
     return configured;
   }
 
-  /**
-   * Redact a developer-supplied formatting input when redaction is enabled.
-   * Applies to values that are interpolated at runtime — the prefix, the
-   * caller context, the step identifier, and the inspect label — which reach
-   * the console outside `processLogData`.
-   */
+  /** Redact a runtime string that reaches the console outside `processLogData`. */
   private safeText(text: string, redaction: RedactionOptions | false): string {
     return redaction ? redactString(text, redaction) : text;
   }
@@ -252,7 +260,12 @@ export class Logger {
   /**
    * Format a message with optional timestamp, context, and prefix
    */
-  private formatMessage(message: string, levelColor: string | undefined, redaction: RedactionOptions | false): string {
+  private formatMessage(
+    message: string,
+    levelColor: string | undefined,
+    redaction: RedactionOptions | false,
+    entry: EntryPoint,
+  ): string {
     const parts: string[] = [];
 
     if (this.config.showTimestamp) {
@@ -261,13 +274,11 @@ export class Logger {
     }
 
     if (this.config.showContext) {
-      const context = this.getCallerContext();
+      const context = this.getCallerContext(entry);
       if (context) {
-        // A file name is runtime input like the prefix: a generated script or
-        // an email-named file reaches the console here. Every runtime string
-        // this method adds goes through safeText; the timestamp is the only
-        // part it formats itself.
-        parts.push(this.colorize(`[${this.safeText(context, redaction)}]`, colors.dim));
+        // A file name, so the encoded-secret rule does not apply to it.
+        const safeContext = redaction ? redactName(context, redaction) : context;
+        parts.push(this.colorize(`[${safeContext}]`, colors.dim));
       }
     }
 
@@ -295,21 +306,23 @@ export class Logger {
   /**
    * Process message and arguments for logging
    *
-   * The raw message is redacted first, THEN formatted. formatMessage redacts the
-   * runtime parts it adds itself (prefix, caller context) through safeText; the
-   * timestamp is the only part it generates.
+   * The raw message is redacted first, THEN formatted.
    */
   private processLogData(
+    entry: EntryPoint,
     message: string,
     args: unknown[],
     levelColor?: string,
     redaction: RedactionOptions | false = this.effectiveRedaction(),
   ): [string, unknown[]] {
     if (!redaction) {
-      return [this.formatMessage(message, levelColor, false), args];
+      return [this.formatMessage(message, levelColor, false, entry), args];
     }
 
-    return [this.formatMessage(redactString(message, redaction), levelColor, redaction), sanitizeArgs(args, redaction)];
+    return [
+      this.formatMessage(redactString(message, redaction), levelColor, redaction, entry),
+      sanitizeArgs(args, redaction),
+    ];
   }
 
   /**
@@ -324,8 +337,12 @@ export class Logger {
    * ```
    */
   public log(message: string, ...args: unknown[]): void {
+    this.logFrom(Logger.prototype.log, message, args);
+  }
+
+  private logFrom(entry: EntryPoint, message: string, args: unknown[]): void {
     if (this.isVerboseEnabled()) {
-      const [processedMessage, processedArgs] = this.processLogData(message, args, colors.cyan);
+      const [processedMessage, processedArgs] = this.processLogData(entry, message, args, colors.cyan);
       console.log(processedMessage, ...processedArgs);
     }
   }
@@ -343,7 +360,7 @@ export class Logger {
    */
   public error(message: string, ...args: unknown[]): void {
     const label = this.colorize("[ERROR]", colors.red, colors.bold);
-    const [processedMessage, processedArgs] = this.processLogData(message, args, colors.red);
+    const [processedMessage, processedArgs] = this.processLogData(Logger.prototype.error, message, args, colors.red);
     console.error(label, processedMessage, ...processedArgs);
   }
 
@@ -360,7 +377,7 @@ export class Logger {
    */
   public warn(message: string, ...args: unknown[]): void {
     const label = this.colorize("[WARN]", colors.yellow, colors.bold);
-    const [processedMessage, processedArgs] = this.processLogData(message, args, colors.yellow);
+    const [processedMessage, processedArgs] = this.processLogData(Logger.prototype.warn, message, args, colors.yellow);
     console.warn(label, processedMessage, ...processedArgs);
   }
 
@@ -378,7 +395,7 @@ export class Logger {
    */
   public info(message: string, ...args: unknown[]): void {
     const label = this.colorize("[INFO]", colors.blue, colors.bold);
-    const [processedMessage, processedArgs] = this.processLogData(message, args, colors.blue);
+    const [processedMessage, processedArgs] = this.processLogData(Logger.prototype.info, message, args, colors.blue);
     console.info(label, processedMessage, ...processedArgs);
   }
 
@@ -390,14 +407,14 @@ export class Logger {
    *
    * @example
    * ```typescript
-   * logger.debug("Cache lookup", { key: "user:123", hit: true });
-   * // Output (if verbose): [DEBUG] Cache lookup { key: "user:123", hit: true }
+   * logger.debug("Cache lookup", { cacheKey: "user:123", hit: true });
+   * // Output (if verbose): [DEBUG] Cache lookup { cacheKey: "user:123", hit: true }
    * ```
    */
   public debug(message: string, ...args: unknown[]): void {
     if (this.isVerboseEnabled()) {
       const label = this.colorize("[DEBUG]", colors.gray);
-      const [processedMessage, processedArgs] = this.processLogData(message, args, colors.gray);
+      const [processedMessage, processedArgs] = this.processLogData(Logger.prototype.debug, message, args, colors.gray);
       console.debug(label, processedMessage, ...processedArgs);
     }
   }
@@ -423,15 +440,12 @@ export class Logger {
    */
   public time(label: string): (meta?: Record<string, unknown>) => void {
     const start = performance.now();
-    return (meta?: Record<string, unknown>) => {
+    const done = (meta?: Record<string, unknown>) => {
       const duration = performance.now() - start;
       const message = `${label} completed in ${duration.toFixed(2)}ms`;
-      if (meta) {
-        this.log(message, meta);
-      } else {
-        this.log(message);
-      }
+      this.logFrom(done, message, meta ? [meta] : []);
     };
+    return done;
   }
 
   /**
@@ -459,7 +473,13 @@ export class Logger {
     // processLogData, so it needs the same redaction as the description.
     const redaction = this.effectiveRedaction();
     const label = this.colorize(`[Step ${this.safeText(String(step), redaction)}]`, colors.cyan, colors.bold);
-    const [processedMessage, processedArgs] = this.processLogData(description, data ? [data] : [], undefined, redaction);
+    const [processedMessage, processedArgs] = this.processLogData(
+      Logger.prototype.step,
+      description,
+      data ? [data] : [],
+      undefined,
+      redaction,
+    );
     console.log(label, processedMessage, ...processedArgs);
   }
 
@@ -506,7 +526,7 @@ export class Logger {
       formatted = redaction ? WITHHELD : String(value);
     }
 
-    console.log(this.formatMessage(header, undefined, redaction));
+    console.log(this.formatMessage(header, undefined, redaction, Logger.prototype.inspect));
     console.log(formatted);
     console.log(footer);
   }

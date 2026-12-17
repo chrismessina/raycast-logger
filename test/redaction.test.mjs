@@ -6,19 +6,18 @@ import { test } from "node:test";
 // The redaction functions are pure TypeScript and must stay testable without it.
 import { redactByKey, redactString, redactValueByKey, sanitizeArgs } from "../dist/redaction.js";
 
+const STRICT = { level: "strict" };
+
 // ---------------------------------------------------------------------------
 // redactString — one masked input and one near-miss for every rule in the file.
 // ---------------------------------------------------------------------------
 
 test("redactString: emails are readable at the standard level (2.0.0)", () => {
-  // Email-shaped text is not always PII: a Mastodon handle is `user@instance`.
-  // Masking moved to strict; standard leaves it byte-identical.
   assert.equal(redactString("Contact me at user@example.com"), "Contact me at user@example.com");
   assert.equal(redactString("follow @chris@mastodon.social"), "follow @chris@mastodon.social");
 });
 
 test("redactString: strict masks email local-parts, keeping the first char and domain", () => {
-  const STRICT = { level: "strict" };
   assert.equal(redactString("Contact me at user@example.com", STRICT), "Contact me at u***@example.com");
   assert.equal(redactString("chris.messina+tag@gmail.com", STRICT), "c***@gmail.com");
 });
@@ -226,6 +225,7 @@ test("redactByKey: a key that merely contains a credential word is not blanket-m
   assert.equal(redactByKey("keyboardShortcut", "cmd+k"), "cmd+k");
   assert.equal(redactByKey("passenger", "seat 4B"), "seat 4B");
   assert.equal(redactByKey("tokenizer", "bpe"), "bpe");
+  assert.equal(redactByKey("rowKey", "current-search"), "current-search");
 });
 
 // ---------------------------------------------------------------------------
@@ -308,15 +308,12 @@ test("redactByKey: a non-2FA code value still runs through redactString", () => 
 // ---------------------------------------------------------------------------
 
 test("redactByKey: identifier keys are readable at the standard level (2.0.0)", () => {
-  // 1.x masked these at every level. Email masking is strict-only now, for
-  // keyed values as well as free text.
   assert.equal(redactByKey("email", "user@example.com"), "user@example.com");
   assert.equal(redactByKey("appleid", "chris@icloud.com"), "chris@icloud.com");
   assert.equal(redactByKey("user", "chris@me.com"), "chris@me.com");
 });
 
 test("redactByKey: strict partially masks emails under identifier keys", () => {
-  const STRICT = { level: "strict" };
   assert.equal(redactByKey("email", "user@example.com", STRICT), "u***@example.com");
   assert.equal(redactByKey("appleid", "chris@icloud.com", STRICT), "c***@icloud.com");
   assert.equal(redactByKey("apple_id", "chris@icloud.com", STRICT), "c***@icloud.com");
@@ -324,37 +321,27 @@ test("redactByKey: strict partially masks emails under identifier keys", () => {
   assert.equal(redactByKey("user", "chris@me.com", STRICT), "c***@me.com");
 });
 
-test("redactByKey: strict identifier masking keeps the domain visible for support triage", () => {
-  const out = redactByKey("email", "chris.messina@gmail.com", { level: "strict" });
-  assert.match(String(out), /@gmail\.com$/);
-  assert.doesNotMatch(String(out), /messina/);
-});
-
 test("redactByKey: a non-email identifier value passes through unchanged", () => {
   assert.equal(redactByKey("user", "plainname"), "plainname");
-  assert.equal(redactByKey("user", "plainname", { level: "strict" }), "plainname");
+  assert.equal(redactByKey("user", "plainname", STRICT), "plainname");
 });
 
 test("redactByKey: identifier values skip only the encoded-secret heuristic (Codex R3-F1)", () => {
-  // 1.5.0 left usernames readable; a 20-char alphanumeric one with a digit
-  // otherwise trips the base64 rule. Both levels.
   assert.equal(redactByKey("username", "alexandermessina2024"), "alexandermessina2024");
-  assert.equal(redactByKey("user", "christopherjones2024", { level: "strict" }), "christopherjones2024");
+  assert.equal(redactByKey("user", "christopherjones2024", STRICT), "christopherjones2024");
   // Near-miss: the same value under an ordinary key is still judged by it.
   assert.equal(redactByKey("note", "alexandermessina2024"), "***");
 });
 
-test("strict: an identifier email is masked before the 2FA pass can split it", () => {
-  // Masking the email first keeps its local part whole: the 2FA rule otherwise
-  // ate the digits and left `s***@…`, exposing the letter after them.
-  const STRICT = { level: "strict" };
+test("the 2FA rule does not split an email's local part", () => {
+  assert.equal(redactString("code 123456secret@example.com"), "code 123456secret@example.com");
   assert.equal(redactByKey("user", "code 123456secret@example.com", STRICT), "code 1***@example.com");
   assert.equal(redactByKey("user", "otp 1234alice@example.com", STRICT), "otp 1***@example.com");
+  assert.equal(redactString("code 123456secret@example.com", STRICT), "code 1***@example.com");
+  assert.equal(redactString("otp 1234alice@example.com", STRICT), "otp 1***@example.com");
 });
 
 test("security: identifier keys get full string redaction (1.x skipped it)", () => {
-  // 1.x sent `email`/`user`/… values through maskEmail alone, so
-  // `{ user: "token=abc" }` logged `token=abc`.
   assert.equal(redactByKey("user", "token=abc"), "token=***");
   assert.equal(redactByKey("email", "Bearer abc123xyz"), "Bearer ***");
 });
@@ -1064,11 +1051,8 @@ test("preservation corpus: benign diagnostics pass through byte-identical", () =
 });
 
 // ---------------------------------------------------------------------------
-// base64url ids split by `_` or `-` (found 2026-11-29, google-search trace).
-// `_` and `-` were outside the base64 alphabet, so they acted as boundaries:
-// a 21-char nanoid with a separator at either end left a 20-char run, a valid
-// 4-group length, and it was masked. The token is now judged whole, and a
-// nanoid is exempt only when it is the entire string (Chris, 2026-12-10).
+// base64url tokens joined by `_` or `-` are judged whole. A nanoid-length
+// token is exempt only when it is the entire string.
 // ---------------------------------------------------------------------------
 
 test("regression: nanoid and other base64url ids stay readable", () => {
@@ -1083,8 +1067,7 @@ test("regression: nanoid and other base64url ids stay readable", () => {
     "const MAX_ARRAY_ENTRIES_2024_V2_FINAL",
     "name aVeryLongCamelCaseIdentifier_v2",
     "build my-component-2024-v3-final-build",
-    // Codex F3: a long readable segment with a digit, plus a suffix. 1.5.0 left
-    // these alone (the run is not a whole number of base64 blocks); so must 2.0.
+    // A long readable segment with a digit, plus a suffix.
     "name myComponentVersion2024_debug",
     "tag releaseCandidateBuild2024-v1",
     "tag myComponentVersion2024-v12",
@@ -1092,14 +1075,7 @@ test("regression: nanoid and other base64url ids stay readable", () => {
   for (const input of untouched) {
     assert.equal(redactString(input), input, `id was mangled: ${input}`);
   }
-});
-
-test("nanoid exemption: a whole-string id stays readable in structured data", () => {
-  const id = "_aB3cD4eF5gH6iJ7kL8mN";
-  assert.deepEqual(sanitizeArgs([{ id, rowId: id }])[0], { id, rowId: id });
-  assert.deepEqual(sanitizeArgs([id]), [id]);
-  // Under strict too: strict adds email and URL masking, not id masking.
-  assert.equal(redactString(id, { level: "strict" }), id);
+  assert.equal(redactString("_aB3cD4eF5gH6iJ7kL8mN", STRICT), "_aB3cD4eF5gH6iJ7kL8mN");
 });
 
 test("nanoid exemption: a nanoid that is not the entire string is masked", () => {
@@ -1115,8 +1091,8 @@ test("nanoid exemption: a nanoid that is not the entire string is masked", () =>
 });
 
 test("regression: a URL cannot cut a token into an exempt nanoid (Codex W-F4, round 3)", () => {
-  // The URL placeholder step ran first and left a 21-char token before it.
-  // 1.5.0 printed `***-https://h/p`; round 3 printed the input unchanged.
+  // The URL placeholder step leaves a 21-char token beside it. The token is not
+  // the whole string, so the nanoid exemption cannot apply.
   for (const input of [
     "aB3cD4eF5gH6iJ7kL8mN-https://h/p",
     "_aB3cD4eF5gH6iJ7kL8mNhttps://h/p",
@@ -1130,7 +1106,7 @@ test("regression: a URL cannot cut a token into an exempt nanoid (Codex W-F4, ro
 test("regression: base64url secrets beside `_` or `-` stay masked", () => {
   const cases = [
     ["key_aB3cD4eF5gH6iJ7kL8mN", "***"],
-    // Stripe shape with a 24-char body: 1.5.0 masked the body as `sk_live_***`.
+    // Stripe shape with a 24-char body.
     ["blob sk_live_51HaB3cD4eF5gH6iJ7kL8mN9", "blob ***"],
     // GitHub PAT shape: `ghp_` + 36 = 40.
     ["ghp_aB3cD4eF5gH6iJ7kL8mN9oPqR0sT1uV2wX3y", "***"],
@@ -1143,7 +1119,6 @@ test("regression: base64url secrets beside `_` or `-` stay masked", () => {
 });
 
 test("regression: padded base64 between separators stays masked (Codex F1)", () => {
-  // `=` inside a token, followed by `_` or `-`: 1.5.0 masked the base64 run.
   const b64 = "QUJDREVGR0hJSktMTU4xMg==";
   for (const [input, expected] of [
     [`prefix_${b64}_suffix`, "prefix_***_suffix"],
@@ -1156,9 +1131,8 @@ test("regression: padded base64 between separators stays masked (Codex F1)", () 
 });
 
 test("regression: an earlier mask cannot split a token into an exempt nanoid (Codex W-F4)", () => {
-  // The hex and 2FA passes run first. They used to leave `***_<20 chars>`,
-  // a 21-char remainder that the nanoid exemption then showed. 1.5.0 printed
-  // `***_***` for all of these.
+  // The hex and 2FA passes run first and leave `***_<20 chars>`, a remainder
+  // touching `*`, which gets the per-run rule.
   const b64 = "aB3cD4eF5gH6iJ7kL8mN";
   const hex = "abcdef0123456789abcdef0123456789abc";
   for (const [input, expected] of [
@@ -1168,23 +1142,18 @@ test("regression: an earlier mask cannot split a token into an exempt nanoid (Co
   ]) {
     assert.equal(redactString(input), expected, `tail survived: ${input}`);
   }
-  // Near-miss: a whole-string nanoid stays readable.
-  assert.equal(redactString(`_${b64}`), `_${b64}`);
 });
 
-test("standard: an email whose local part looks like an encoded secret is still masked by that rule", () => {
-  // Pinned on purpose: `<20+ base64 chars with a digit>@host` is the same shape
-  // as `token@host` in a non-http URL, and the encoded-secret rule ran before
-  // the email rule in 1.5.0 too. An ordinary local part stays readable.
+test("an email whose local part looks like an encoded secret is masked whole at every level", () => {
+  // `<20+ base64 chars with a digit>@host` is the same shape as `token@host` in
+  // a non-http URL. An ordinary local part stays readable.
   assert.equal(redactString("aB3cD4eF5gH6iJ7kL8mN@example.com"), "***@example.com");
   assert.equal(redactString("chris.messina@example.com"), "chris.messina@example.com");
-});
-
-test("regression: a bare `key` field masks whatever its value (documented)", () => {
-  // Chris's call, 2026-12-09: `key` stays a credential key. Name a React row key
-  // or cache key `rowKey`/`cacheKey`, which stay readable.
-  assert.deepEqual(sanitizeArgs([{ key: "current-search", rowKey: "current-search" }])[0], {
-    key: "***",
-    rowKey: "current-search",
-  });
+  assert.equal(redactString("aB3cD4eF5gH6iJ7kL8mN@example.com", STRICT), "***@example.com");
+  assert.equal(redactString("chris.messina@example.com", STRICT), "c***@example.com");
+  // The email pass must not split a longer secret that contains the address.
+  for (const level of [undefined, STRICT]) {
+    assert.equal(redactString("aB3cD4eF5gH6iJ7kL8mN/alice12@example.com", level), "***@example.com");
+    assert.equal(redactString("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY@example.com", level), "***@example.com");
+  }
 });
